@@ -29,7 +29,7 @@
 set -Eeuo pipefail
 
 # ── Defaults / Metadaten ────────────────────────────────────────────────────
-INSTALLER_VERSION="1.0.2"
+INSTALLER_VERSION="1.0.3"
 APP_NAME="HoneyPotServer"
 APP_SLUG="honeypot-server"
 CT_HOSTNAME_DEFAULT="honeypot"
@@ -855,6 +855,10 @@ touch /var/lib/honeypot-server/opencanary.log
 chown honeypot:honeypot /var/lib/honeypot-server/opencanary.log
 chmod 0640 /var/lib/honeypot-server/opencanary.log
 
+echo ">>> Template-sshd deaktivieren (Port 22 gehört Cowrie) ..."
+systemctl disable --now ssh.socket ssh.service >/dev/null 2>&1 || true
+systemctl mask ssh.socket ssh.service >/dev/null 2>&1 || true
+
 echo ">>> Dienste aktivieren + starten ..."
 systemctl daemon-reload
 systemctl enable honeypot-opencanary honeypot-cowrie honeypot-server >/dev/null 2>&1 || true
@@ -884,7 +888,33 @@ for svc in honeypot-opencanary honeypot-cowrie honeypot-server; do
     die "Dienst $svc läuft nicht."
   fi
 done
-echo ">>> Healthcheck OK (HTTP 200 auf /health, alle drei Dienste aktiv)."
+
+echo ">>> Prüfe Köder-Ports (21,22,23,80,443,1433,3306,3389,5900,6379,27017) ..."
+PORTS_OK=""
+for _ in $(seq 1 15); do
+  MISSING_PORTS=""
+  for port in 21 22 23 80 443 1433 3306 3389 5900 6379 27017; do
+    if ! ss -tln 2>/dev/null | grep -qE "[:.]${port}[[:space:]]"; then
+      MISSING_PORTS+=" ${port}"
+    fi
+  done
+  if [[ -z "$MISSING_PORTS" ]]; then
+    PORTS_OK=1
+    break
+  fi
+  sleep 1
+done
+if [[ -z "$PORTS_OK" ]]; then
+  echo "--- Aktuelle TCP-Listener ---" >&2
+  ss -tlnp >&2 || true
+  echo "--- honeypot-cowrie (letzte Zeilen) ---" >&2
+  journalctl -u honeypot-cowrie -n 25 --no-pager >&2 || true
+  echo "--- honeypot-opencanary (letzte Zeilen) ---" >&2
+  journalctl -u honeypot-opencanary -n 25 --no-pager >&2 || true
+  die "Köder-Ports lauschen nicht:${MISSING_PORTS}"
+fi
+echo "    Alle Köder-Ports lauschen."
+echo ">>> Healthcheck OK (HTTP 200 auf /health, alle drei Dienste aktiv, alle Köder-Ports offen)."
 
 rm -rf /tmp/honeypot-server-src /tmp/honeypot-server.tar.gz /tmp/nodesource-setup.sh
 echo ">>> Setup abgeschlossen."
