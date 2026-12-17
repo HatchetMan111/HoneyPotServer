@@ -68,6 +68,25 @@ Köder-Dienste starten → Verifikation → Zusammenfassung mit UI-Passwort.
 Danach: UI öffnen, Alert-URL setzen, im Router nur die gewünschten Köder-Ports
 auf die CT-IP weiterleiten (siehe [Sicherheit](#sicherheit--isolation-wichtig)).
 
+Am Ende steht z. B. (das **UI-Passwort wird immer angezeigt** und zusätzlich in
+`/root/honeypot-server-login.txt` im Container mit `chmod 600` gespeichert):
+
+```text
+  ════════════════════════════════════════════════════════════
+    🌐 Web-UI:        http://10.120.1.250:8785
+    🔑 UI-Passwort:   AbC123… (wird hier im Klartext ausgegeben)
+    📝 Login-Datei:   /root/honeypot-server-login.txt (im CT, chmod 600)
+    🔌 API-Health:    http://10.120.1.250:8785/health
+    🐚 Terminal:      pct enter 250
+    🔑 Root-PW (CT):  …
+    🕸  Honeypots:     Cowrie 3.1.12 · OpenCanary 0.9.10
+    📊 Ressourcen:    2 vCPU, 2048 MB RAM, 8 GB Disk (local)
+    📁 App:           /opt/honeypot-server
+    💾 Daten:         /var/lib/honeypot-server (im CT, bleibt bei --update)
+    🔧 Installer:     v1.0.5
+  ════════════════════════════════════════════════════════════
+```
+
 ## Ressourcen
 
 | Lastprofil | vCPU | RAM | Disk |
@@ -215,6 +234,135 @@ stellen und alle Ports freigeben:
    Löschfrist setzen (`retention_days`, Default 30), keine Rohdaten
    veröffentlichen, keine Köder, die Unbeteiligte zu Straftaten verleiten.
 
+## Produktiv einrichten (Schritt für Schritt)
+
+### 1. Vorbereitung & Planung
+
+- **Backup/Snapshot** der bestehenden CTs/VMs bzw. der PVE-Konfiguration machen
+  (z. B. `vzdump` des betroffenen CTs) – der Honeypot ist neu, aber die
+  Portfreigaben/Firewall-Änderungen betreffen die Umgebung.
+- **Storage prüfen:** `pvesm status --content rootdir`. Der Installer braucht
+  für den CT `Disk + 1 GB` frei und nimmt bevorzugt einen Thin-Pool; ist der zu
+  voll, weicht er mit Warnung auf einen anderen Storage aus. Storage bei Bedarf
+  explizit setzen: `--storage local` (oder `local-lvm`, wenn dort genug frei ist).
+- **Netz planen:** Idealerweise eine eigene Bridge/VLAN/SDN (DMZ) ohne Route
+  ins normale LAN. Falls das der Heimrouter nicht hergibt: Proxmox-Firewall
+  am CT aktivieren und Regeln setzen (siehe [Sicherheit](#sicherheit--isolation-wichtig)).
+- **Admin-Zugriff planen:** UI nur aus LAN/VPN (z. B. VPN/Tailscale oder
+  Reverse Proxy mit TLS im LAN) – **nie** Port 8785 ins Internet freigeben.
+  Admin-SSH gibt es im CT nicht (Port 22 gehört Cowrie).
+- **CT-ID/IP/Hostname** festlegen (z. B. `--id 250 --hostname honeypot --ip
+  10.120.1.250/24 --gateway 10.120.1.1`) oder DHCP nutzen.
+
+### 2. Installation (Beispiel produktiv)
+
+```bash
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/HoneyPotServer/main/install/honeypot.sh)" \
+  --id 250 --hostname honeypot --storage local --rootfs 8 --cores 2 --memory 2048 \
+  --ip 10.120.1.250/24 --gateway 10.120.1.1
+```
+
+- **UI-Passwort nicht per `--ui-password` auf die Kommandozeile schreiben**
+  (Landet in Shell-History/Prozessliste). Ohne Option wird ein Passwort
+  generiert und **am Ende der Installation angezeigt**.
+- Nach dem Lauf prüfen: Web-UI, **UI-Passwort**, Login-Datei
+  `/root/honeypot-server-login.txt` (chmod 600), Services aktiv, alle
+  Köder-Ports offen.
+- Passwort jederzeit abrufen:
+  ```bash
+  pct exec 250 -- cat /root/honeypot-server-login.txt
+  # oder:
+  pct exec 250 -- grep HONEYPOT_UI_PASSWORD /opt/honeypot-server/.env.runtime
+  ```
+- Zugangsdaten in den Passwortmanager legen; nicht in Git, Tickets oder Chats.
+
+### 3. Exposition & Isolation
+
+- **Router (FRITZ!Box o. ä.):** Nur die Köder-Ports auf die CT-IP weiterleiten,
+  die man wirklich testen will (Internet → Freigaben → Portfreigaben → Gerät/CT-IP).
+  Empfehlung zum Start: **22 (SSH), 80 (HTTP)**; optional 23, 443, 21, 3306,
+  1433, 3389, 5900, 6379, 27017. Keine Freigabe für 8785, kein Admin-SSH.
+- **Proxmox-Firewall / VLAN (dringend empfohlen):**
+  - `pct set 250 --firewall 1` (bzw. GUI: CT → Firewall aktivieren)
+  - **eingehend:** Köder-Ports nur für die weitergeleiteten Ports erlauben;
+    UI 8785 nur von Admin-IP/VPN; alles andere DROP.
+  - **ausgehend:** Default DROP; Zugriff aufs LAN (`10.120.1.0/24`) blockieren
+    (außer ggf. Admin-IP und das Alert-Ziel, z. B. Apprise-Hub/Home Assistant);
+    Internet nur für Updates und/oder Alert-Ziele erlauben.
+  - Test: `curl http://<CT-IP>:8785/health` von Admin-IP muss klappen, von
+    einem nicht-Admin-Host nicht; Köder-Ports von außen prüfen.
+- **LXC-Grundregeln:** unprivileged, kein Docker, keine Host-Mounts, keine
+  SSH-Keys/Proxmox-Tokens/echten Zugangsdaten im CT; keine echten Dienste im
+  selben Segment wie der Köder. Der Container teilt den Host-Kernel – bei
+  Fehlkonfiguration ist das ein Risiko, deshalb Isolation ernst nehmen.
+
+### 4. Alerts konfigurieren
+
+- UI → **Einstellungen**: Apprise-URLs (eine pro Zeile), z. B.
+  `ntfy://ntfy.sh/dein-thema`, `mailto://user:pass@gmail.com`,
+  `json://192.168.1.20:8080/hook`; Sofortalarm-Schwelle (Default `high`),
+  Digest aktivieren + Intervall (Default 10 min), Aufbewahrung.
+- **Testalarm senden** und Zustellung prüfen (Alert-Protokoll in der UI).
+- Egress beachten: Wenn ausgehend blockiert ist, das Alert-Ziel explizit
+  erlauben. Alert-Kanäle/Tokens nicht in Git; sie liegen in der SQLite im CT.
+- Empfehlung: `high` sofort (Login akzeptiert, Befehle, Uploads), Rest als
+  Digest – verhindert Alarm-Flut durch SSH-Bruteforce.
+
+### 5. Betrieb, Updates, Backups
+
+- **Status:** `…/install/honeypot.sh --status --id 250` (Services, Versionen,
+  Web-UI-Health). Nach Änderungen einen **Reboot-Test** machen:
+  `pct reboot 250`, danach Status/Ports prüfen (`onboot=1` ist gesetzt).
+- **Update:** `… --update --id 250` – baut Code/Frontend neu, aktualisiert die
+  venv-Pakete (Cowrie, OpenCanary, FastAPI, Apprise), schreibt Configs/Units
+  neu; **Ereignisse, Einstellungen, UI-Passwort und Downloads bleiben erhalten**.
+  Vorher `vzdump 250` oder Snapshot; danach `--status`.
+- **Basis-Updates im CT:** Template-Pakete nicht vergessen:
+  `pct exec 250 -- apt-get update && pct exec 250 -- apt-get upgrade -y`
+  (oder `unattended-upgrades`), danach Dienste/Reboot prüfen.
+- **Logs & Disk:** OpenCanary rotiert (5×10 MB); Cowrie-Logs
+  (`cowrie.log`/`cowrie.json`) und `http-decoy.jsonl` wachsen mit dem Traffic –
+  `df -h` im CT beobachten, bei Dauerbetrieb Logrotate/Retention ergänzen.
+  Events werden nach `retention_days` (Default 30) gelöscht, Payloads nach
+  `payload_retention_days` (Default 7).
+- **Backup:** `/var/lib/honeypot-server/honeypot.sqlite3` (Events/Einstellungen),
+  `/opt/honeypot-server/.env.runtime` (UI-Passwort), optional Downloads;
+  einfachste Variante: `vzdump 250`.
+- **Monitoring:** `/health` in Uptime-Kuma/Home Assistant überwachen; die
+  Alert-Zustellung regelmäßig per Testalarm prüfen.
+- **UI-Passwort ändern:**
+  ```bash
+  pct exec 250 -- sed -i 's|^HONEYPOT_UI_PASSWORD=.*|HONEYPOT_UI_PASSWORD=NeuesPasswort123|' /opt/honeypot-server/.env.runtime
+  pct exec 250 -- sed -i 's|^UI-Passwort: .*|UI-Passwort: NeuesPasswort123|' /root/honeypot-server-login.txt
+  pct exec 250 -- systemctl restart honeypot-server
+  ```
+- **Zeit:** Logs werden in UTC gespeichert, die UI zeigt lokale Zeit; Host/CT
+  sollten per NTP synchron sein (wichtig für Korrelation und Log-Vergleiche).
+
+### 6. Datenschutz & Recht
+
+- Loggen von Angreifer-IPs und -Versuchen zum Zweck der Netzsicherheit ist
+  regelmäßig über berechtigtes Interesse (Art. 6 Abs. 1 lit. f DSGVO) bzw.
+  § 32 BDSG argumentierbar – **keine Rechtsberatung**; bei Bedarf Datenschutz-
+  beauftragten/Rechtsbeistand einbeziehen.
+- Datenminimierung: kürzere Retention wenn möglich; UI/DB nur für Admins
+  erreichbar; keine Rohdaten veröffentlichen; keine Köder, die Unbeteiligte zu
+  Straftaten verleiten; **kein Hackback**.
+- Logs können personenbezogene Daten (IPs, Credentials) enthalten – Zugriff
+  beschränken, Löschfristen dokumentieren.
+
+### 7. Produktiv-Checkliste
+
+- [ ] Backup/Snapshot vor der Installation
+- [ ] Storage hat genug Platz (Disk + 1 GB Reserve)
+- [ ] CT unprivileged, isoliert (VLAN/DMZ oder PVE-Firewall mit Egress-Sperre)
+- [ ] UI-Passwort am Installationsende notiert / in Login-Datei gesichert
+- [ ] Router: nur gewünschte Köder-Ports auf CT-IP, **nie 8785**
+- [ ] Alerts konfiguriert und Testalarm erfolgreich
+- [ ] `--status` grün, Reboot-Test gemacht
+- [ ] Update- und Backup-Routine festgelegt, Retention geprüft
+- [ ] Monitoring auf `/health`
+
 ## Betrieb
 
 ```bash
@@ -250,6 +398,78 @@ pct exec <CTID> -- systemctl restart honeypot-server
 `pct exec <CTID> -- sqlite3 ... ".backup ..."` oder Dateikopie bei gestopptem
 Service); Downloads liegen unter
 `/var/lib/honeypot-server/cowrie/var/lib/cowrie/downloads`.
+
+## Chancen & Grenzen
+
+### Chancen – was ein Honeypot realistisch bringt
+
+- **Frühwarnung:** Man sieht Scans, Brute-Force-Wellen und neue Angriffsmuster
+  auf den Ködern, bevor sie (hoffentlich) echte Dienste treffen.
+- **Angreiferprofile & TTPs:** Quell-IPs, Versuchte Zugangsdaten, Befehle,
+  HTTP-Pfade/User-Agents, Payload-Hashes und Session-Zusammenhänge – als
+  Grundlage für eigene Auswertung und Detection-Regeln.
+- **ARTEX-/LLM-Agent-Hinweise:** Die UA-Fingerprints (`artex-enrich/`, `norma/`,
+  `artex-selfupdate`) und die Multi-Dienst-Verhaltenskorrelation machen
+  automatisierte, mehrstufige Angriffe sichtbar – als Indiz, nicht als Beweis.
+- **Datenbasis für Abwehr:** CSV-Export der Ereignisse und IP-Listen-Export
+  (ab N Ereignissen) zur lokalen Weiterverarbeitung (z. B. Fail2ban/CrowdSec/
+  Firewall – nur nach eigener Prüfung, keine ungeprüften Fremdlisten).
+- **Lern- und Übungsfeld:** Realistische Angriffsdaten für Detection-
+  Engineering, Incident-Response-Übungen und Verständnis von Bot-/LLM-Angriffen.
+- **Ablenkung/Tripwire:** Köder binden Aufmerksamkeit und liefern ein
+  zusätzliches Signal in einem segmentierten Netz.
+- **Geringer Ressourcenbedarf:** 2 vCPU / 2 GB RAM / 8 GB Disk, kein Docker,
+  kein Cloud-Dienst, alles lokal.
+
+### Grenzen – wo der Honeypot endet
+
+- **Kein Schutzschild und kein IDS für echte Dienste:** Der Honeypot schützt
+  nichts – er beobachtet nur die Köder. Wer Einbrüche in die eigenen Dienste
+  erkennen und blockieren will, braucht Logs/IDS auf den echten Systemen
+  (CrowdSec, Fail2ban, Suricata, Wazuh, zentrale Logs) und Patchmanagement.
+- **Heimanschluss = überwiegend Rauschen:** Ohne beworbene Domain/Ports kommen
+  meist Standard-Bots (SSH-Bruteforce, Web-Scans); gezielte Angriffe sind
+  selten. Die Datenmenge ist mit einem exponierten VPS/T-Pot nicht vergleichbar.
+- **Low-/Medium-Interaction:** Cowrie/OpenCanary/der HTTP-Köder sind
+  Emulatoren – keine echte Shell, keine Malware-Ausführung, kein High-
+  Interaction-Modus. Erfahrene Angreifer können Köder erkennen; verschlüsselte
+  Protokolle/Payloads werden nur begrenzt erfasst.
+- **ARTEX & Co. sind nur Indizien:** User-Agents sind änderbar, `norma/` teilen
+  sich andere Tools, Verhaltensmuster können False Positives erzeugen.
+  Es gibt keine Attribution, kein Geo/ASN (noch nicht eingebaut) und keine
+  Gewähr, dass ein Treffer wirklich ein LLM-Agent ist.
+- **Keine automatische Reaktion:** Es wird nur protokolliert und exportiert;
+  kein automatisches Blockieren, kein Tarpit, kein aktives Gegen-Scannen.
+- **LXC teilt den Host-Kernel:** Unprivilegiert + isoliert betreiben; keine
+  echten Zugänge/Secrets im CT; High-Interaction gehört in eine VM mit
+  separatem Netz, nicht in diesen Container.
+- **Betriebsaufwand:** Alerts müssen konfiguriert/getunt werden (sonst Flut);
+  Logs wachsen (Cowrie/HTTP-Köder); Updates (Cowrie/OpenCanary/Basis-OS)
+  müssen eingeplant werden; Retention und Disk im Blick behalten.
+- **Beweiswert & Recht:** Logs können personenbezogene Daten enthalten; vor
+  Gericht ist ein Honeypot-Log nicht automatisch ein Beweis; kein Hackback;
+  Datenschutz-/Löschpflichten beachten. Keine Rechtsberatung.
+- **Kein Ersatz für Basishygiene:** Patchmanagement, MFA, starke Passwörter,
+  Segmentierung, Backups und minimale Rechte bleiben die eigentliche Verteidigung.
+
+### Wann lohnt sich was?
+
+| Ziel | Empfehlung |
+|---|---|
+| Frühwarnung/Lernen im Homelab, günstig | **HoneyPotServer-LXC** (dieses Projekt) |
+| Gezielte LLM-/ARTEX-Angriffe sichtbar machen | Honeypot + Log-/IDS-Auswertung auf echten Diensten; Honeypot allein sieht nur Köder |
+| Einbrüche in eigene Dienste erkennen/blocken | CrowdSec/Fail2ban/Suricata/Wazuh + zentrale Logs; Honeypot ergänzt als Tripwire |
+| Breite Internet-Threat-Intel (viele Angreifer) | VPS/VM mit T-Pot – mehr Exposition, mehr Daten, mehr Aufwand |
+| Hohe Interaktion/Malware-Analyse | Isolierte VM mit High-Interaction im eigenen Netz – nicht dieses LXC |
+| Interner Tripwire ohne Exposition | Canarytokens/Tripwire-Dateien oder Honeypot nur im LAN-Segment |
+
+### Ausbauideen (bewusst noch nicht eingebaut)
+
+- Lokale GeoIP/ASN-Anreicherung (DB-IP Lite/GeoLite) und Reverse-DNS.
+- Direkte Exporte/Adapter für Fail2ban, nftables, CrowdSec (bisher CSV/IP-Liste).
+- Cowrie-TTY-Replay und Session-Timeline in der UI.
+- Mehrere Sensoren/zentrale Auswertung, E-Mail-Digests, Webhook-Aktionen.
+- Optionale High-Interaction-VM oder VPS-Sensor als zweiter Standort.
 
 ## Bekannte Stolpersteine (LXC)
 
@@ -296,7 +516,7 @@ Service); Downloads liegen unter
   Collector-Offsets/Dedupe/Retention, Alert-Digest/Sofortalarm, komplette
   REST-API inkl. Auth, Filter, Exporte, Einstellungen, HTTP-Köder-Server inkl.
   Credentials/Basic-Auth).
-- **Installer:** `bash harness/run.sh` → **176/176 Checks grün** (Mock-pct/
+- **Installer:** `bash harness/run.sh` → **178/178 Checks grün** (Mock-pct/
   pveam/pvesm/pvesh/qm/curl: Help, Validierung, Happy Path, Storage-/Template-
   Wahl inkl. Voll-Fallback, Idempotenz, `--force`, Update mit Port-/Passwort-
   Erhalt, Status, Uninstall, DNS-Fallback, Fehlerkette, Health-/Service-Fehler).
@@ -307,7 +527,7 @@ Service); Downloads liegen unter
 **Echter Lauf auf ProxSmartHome (17.12.2026):**
 
 - Host: **Proxmox VE 9.1.1** (Kernel 6.17.2), Installer per GitHub-One-Liner
-  (v1.0.4). CT **210 (`honeypot`)**, 2 vCPU / 2048 MB / 8 GB auf `local`
+  (v1.0.5). CT **210 (`honeypot`)**, 2 vCPU / 2048 MB / 8 GB auf `local`
   (Auto-Fallback, weil `local-lvm` nur ~4 GB frei hatte), Debian 12,
   IP `10.120.1.93`, UI-Port 8785.
 - **Installation** nach den unten dokumentierten Fixes erfolgreich; **`--update`**
@@ -324,6 +544,9 @@ Service); Downloads liegen unter
     (medium); `PUT /api-test` → `http_method` (405)
 - UI-Smoke-Test (Playwright) gegen die echte Instanz (`http://10.120.1.93:8785`)
   bestanden (Login, Übersicht, Ereignisse, Angreifer, Einstellungen, 0 Fehler).
+- Installer **v1.0.5**: UI-Passwort wird am Ende der Installation/Updates
+  sichtbar in der Zusammenfassung ausgegeben und zusätzlich als
+  `/root/honeypot-server-login.txt` (chmod 600, nur im CT) hinterlegt.
 - Testdaten/-logs wurden danach geleert; die Instanz läuft sauber weiter.
 - **Nicht real getestet:** `--uninstall` (nur Mock-Harness), Zustellung an einen
   echten ntfy-/Home-Assistant-Kanal (Endpoint/Testlogik getestet), Router-

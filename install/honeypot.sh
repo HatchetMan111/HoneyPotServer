@@ -29,7 +29,7 @@
 set -Eeuo pipefail
 
 # ── Defaults / Metadaten ────────────────────────────────────────────────────
-INSTALLER_VERSION="1.0.4"
+INSTALLER_VERSION="1.0.5"
 APP_NAME="HoneyPotServer"
 APP_SLUG="honeypot-server"
 CT_HOSTNAME_DEFAULT="honeypot"
@@ -860,6 +860,14 @@ touch /var/lib/honeypot-server/opencanary.log
 chown honeypot:honeypot /var/lib/honeypot-server/opencanary.log
 chmod 0640 /var/lib/honeypot-server/opencanary.log
 
+cat > /root/honeypot-server-login.txt <<LOGINEOF
+HoneyPotServer (HonigWacht) – Zugangsdaten
+Web-UI:      http://<CT-IP>:${PORT}
+UI-Passwort: ${UI_PASSWORD}
+Hinweis:     UI nur aus LAN/VPN erreichbar machen; Port ${PORT} nicht ins Internet freigeben.
+LOGINEOF
+chmod 0600 /root/honeypot-server-login.txt
+
 echo ">>> Template-sshd deaktivieren (Port 22 gehört Cowrie) ..."
 systemctl disable --now ssh.socket ssh.service >/dev/null 2>&1 || true
 systemctl mask ssh.socket ssh.service >/dev/null 2>&1 || true
@@ -1028,6 +1036,9 @@ print_summary() {
   ct_ip=$(get_ct_ip "$CT_ID")
   if [[ -z "$ct_ip" ]]; then ct_ip="<IP-ADRESSE>"; fi
   if [[ -z "$shown_pw" ]]; then shown_pw=$(get_ct_ui_password "$CT_ID" || true); fi
+  if [[ -z "$shown_pw" ]]; then
+    shown_pw=$(pct exec "$CT_ID" -- sed -n 's/^UI-Passwort: //p' /root/honeypot-server-login.txt 2>/dev/null | head -n1 || true)
+  fi
   storage_info=$(pct config "$CT_ID" 2>/dev/null \
     | awk -F': ' '/^rootfs/ {split($2, a, ":"); print a[1]; exit}' || true)
   if [[ -z "$storage_info" ]]; then storage_info="$CT_STORAGE"; fi
@@ -1038,8 +1049,9 @@ print_summary() {
   echo ""
   echo -e "  ${GN}${BOLD}════════════════════════════════════════════════════════════${CL}"
   echo -e "  ${GN}  🌐 Web-UI:        http://${ct_ip}:${APP_PORT}${CL}"
+  echo -e "  ${GN}  🔑 UI-Passwort:   ${shown_pw:-<siehe /root/honeypot-server-login.txt>}${CL}"
+  echo -e "  ${GN}  📝 Login-Datei:   /root/honeypot-server-login.txt (im CT, chmod 600)${CL}"
   echo -e "  ${GN}  🔌 API-Health:    http://${ct_ip}:${APP_PORT}${HEALTH_PATH}${CL}"
-  echo -e "  ${GN}  🔑 UI-Passwort:   ${shown_pw:-<siehe .env.runtime>}${CL}"
   echo -e "  ${GN}  🐚 Terminal:      pct enter ${CT_ID}${CL}"
   if [[ -n "$CT_PASSWORD" ]]; then
     echo -e "  ${GN}  🔑 Root-PW (CT):  ${CT_PASSWORD}${CL}"
