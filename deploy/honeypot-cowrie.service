@@ -9,9 +9,10 @@ Type=simple
 User=honeypot
 Group=honeypot
 WorkingDirectory=/var/lib/honeypot-server/cowrie
+Environment=COWRIE_STDOUT=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-ExecStart=/opt/honeypot-server/venvs/cowrie/bin/cowrie start -n
+ExecStart=/opt/honeypot-server/venvs/cowrie/bin/cowrie start
 Restart=always
 RestartSec=5
 TimeoutStopSec=15
