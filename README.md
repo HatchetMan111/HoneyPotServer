@@ -41,15 +41,25 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/HoneyPotS
 
 1. lädt das Debian-12/13-Template (12 bevorzugt, sonst 13), legt einen
    **unprivilegierten** LXC an (Standard: 2 vCPU, 2048 MB RAM, 8 GB Disk,
-   Thin-Pool bevorzugt, `onboot=1`).
-2. installiert im Container Python-venvs für HoneyPotServer, **Cowrie** und
-   **OpenCanary**, baut das React/Vite-Frontend einmalig mit `npm ci && npm run build`.
+   `onboot=1`). Bei der Storage-Wahl werden Thin-Pools bevorzugt, aber nur mit
+   genug freiem Platz (Disk + 1 GB Reserve); sonst fällt es mit Warnung auf den
+   nächsten Storage mit genug Platz zurück (z. B. `local`, wenn `local-lvm`
+   fast voll ist).
+2. installiert im Container die Pakete **ohne Recommends** (`python3-venv`,
+   Build-Tools, curl, openssl, gnupg) und **Node.js 22 über NodeSource**
+   (statt Debian-`npm` mit hunderten Paketen), dann Python-venvs für
+   HoneyPotServer, **Cowrie** und **OpenCanary** sowie den React/Vite-Build
+   (`npm ci && npm run build`).
 3. initialisiert Cowrie (`cowrie init`), schreibt die Köder-Configs
    (`/var/lib/honeypot-server/cowrie/etc/cowrie.cfg`, `/etc/opencanaryd/opencanary.conf`),
-   erzeugt ein Self-Signed-Zertifikat für den HTTPS-Köder.
+   erzeugt ein Self-Signed-Zertifikat für den HTTPS-Köder und deaktiviert/maskiert
+   den **Template-sshd** (`ssh.service`/`ssh.socket`), damit Port 22 Cowrie gehört.
 4. richtet die systemd-Units `honeypot-server`, `honeypot-cowrie` und
-   `honeypot-opencanary` ein (eigener Systemuser `honeypot`, `Restart=always`).
-5. prüft `/health` (HTTP 200), alle drei Services und die Erreichbarkeit vom Host.
+   `honeypot-opencanary` ein (eigener Systemuser `honeypot`, `Restart=always`,
+   `COWRIE_STDOUT=yes` für Vordergrundbetrieb, `AmbientCapabilities` für Ports < 1024).
+5. prüft `/health` (HTTP 200), alle drei Services, **alle Köder-Ports per `ss`**
+   (21, 22, 23, 80, 443, 1433, 3306, 3389, 5900, 6379, 27017) und die
+   Erreichbarkeit vom Host.
 6. gibt URL, UI-Passwort, CT-ID, Portliste und nächste Schritte aus.
 
 **Schritt für Schritt nach dem Paste:** Abfragen (Enter = Standard) → Template →
@@ -78,7 +88,7 @@ bash -c "$(wget -qLO - .../install/honeypot.sh)" --id 250 --port 8785
 |---|---|---|
 | `--id ID` | nächste freie ID (`pvesh nextid`) | Container-ID (prüft `pct` **und** `qm`) |
 | `--hostname NAME` | `honeypot` | CT-Hostname |
-| `--storage NAME` | automatisch | Rootfs-Storage; **Thin-Pools** (`lvmthin`, `zfspool`, `btrfs`) vor `dir`/`lvm` |
+| `--storage NAME` | automatisch | Rootfs-Storage; **Thin-Pools** (`lvmthin`, `zfspool`, `btrfs`) vor `dir`/`lvm`, aber nur wenn genug frei ist (Disk + 1 GB Reserve), sonst Fallback mit Warnung |
 | `--rootfs GB` | 8 | Disk-Größe |
 | `--cores N` | 2 | vCPUs |
 | `--memory MB` | 2048 | RAM |
@@ -106,8 +116,9 @@ STORAGE CT_PASSWORD PORT ALERT_URL UI_PASSWORD`.
 | Komponente | Aufgabe | Ports |
 |---|---|---|
 | **Cowrie** (venv, User `honeypot`) | SSH-/Telnet-Honeypot mit Shell-Emulation: Login-Versuche, Befehle, Session-TTY-Logs, Uploads/Downloads (werden **nie ausgeführt**) | 22 (SSH), 23 (Telnet) |
-| **OpenCanary** (venv, droppt von root auf `honeypot`) | Low-Interaction-Köder | 21 FTP · 80 HTTP · 443 HTTPS · 1433 MSSQL · 3306 MySQL · 3389 RDP · 5900 VNC · 6379 Redis · 27017 MongoDB |
-| **HoneyPotServer** (FastAPI + SQLite + React-UI) | Collector (tailt JSON-Logs), Normalisierung, ARTEX-Heuristik, Alerts, REST-API, Web-UI | 8785 (nur LAN/VPN!) |
+| **OpenCanary** (venv, droppt von root auf `honeypot`) | Low-Interaction-Köder (HTTP/HTTPS sind dort deaktiviert) | 21 FTP · 1433 MSSQL · 3306 MySQL · 3389 RDP · 5900 VNC · 6379 Redis · 27017 MongoDB |
+| **Eigener HTTP/HTTPS-Köder** (im Backend-Prozess) | loggt **alle** Pfade/Methoden/Header/Zugangsdaten (Formular, JSON, Query, Basic-Auth)/User-Agents und antwortet mit einer Fake-Login-Seite (GET 200, POST 401, andere Methoden 405) – so landen auch `/.env`, `/wp-login.php`, `/admin` usw. im Feed | 80 HTTP · 443 HTTPS (Self-Signed) |
+| **HoneyPotServer** (FastAPI + SQLite + React-UI) | Collector (tailt JSON-Logs von Cowrie, OpenCanary und HTTP-Köder), Normalisierung, ARTEX-Heuristik, Alerts, REST-API, Web-UI | 8785 (nur LAN/VPN!) |
 | **Alert-Dispatcher** | Apprise: ntfy, Telegram, E-Mail, Gotify, Discord, Webhook … | ausgehend |
 
 Dateien im Container:
@@ -118,8 +129,9 @@ Dateien im Container:
 - Runtime-Env: `/opt/honeypot-server/.env.runtime` (enthält `HONEYPOT_UI_PASSWORD`)
 - Units: `honeypot-server.service`, `honeypot-cowrie.service`, `honeypot-opencanary.service`
 
-Der Container hat **kein** Admin-SSH: Verwaltung über `pct enter/exec` auf dem
-Host oder die Web-UI. Port 22 gehört Cowrie.
+Der Container hat **kein** Admin-SSH: der sshd des Debian-Templates wird
+deaktiviert und maskiert (`ssh.service`/`ssh.socket`), Port 22 gehört Cowrie.
+Verwaltung über `pct enter/exec` auf dem Host oder die Web-UI.
 
 ### Web-UI
 
@@ -241,15 +253,29 @@ Service); Downloads liegen unter
 
 ## Bekannte Stolpersteine (LXC)
 
-- **Ports < 1024:** Cowrie läuft als User `honeypot` und bekommt
-  `AmbientCapabilities=CAP_NET_BIND_SERVICE`; OpenCanary startet als root und
-  droppt per `--uid=honeypot --gid=honeypot`. Debian-Template mit systemd nötig.
+- **Ports < 1024:** Cowrie und HoneyPotServer laufen als User `honeypot` mit
+  `AmbientCapabilities=CAP_NET_BIND_SERVICE` (22/23 bzw. 80/443); OpenCanary
+  startet als root und droppt per `--uid=honeypot --gid=honeypot`. Debian-Template
+  mit systemd nötig.
 - **Kein Docker:** Cowrie/OpenCanary/Backend laufen nativ in venvs – das ist
   Absicht (unprivilegierter LXC, weniger Angriffsfläche).
 - **Python ≥ 3.11** wird für Cowrie verlangt (Debian 12/13 erfüllen das);
-  Node ≥ 18 für den Vite-Build (Installer hebt ggf. auf Node 22 an).
-- **Kein Admin-SSH im CT:** Port 22 gehört Cowrie. Verwaltung nur über
-  `pct enter/exec` und die UI; kein `openssh-server` im Container installieren.
+  **Node 22** kommt über NodeSource (Debian-`npm` würde hunderte Pakete ziehen).
+- **Kein Admin-SSH im CT:** Der `sshd` des Debian-Templates belegt sonst Port 22
+  und wird vom Installer deaktiviert und maskiert (`ssh.service`/`ssh.socket`);
+  Port 22 gehört Cowrie. Verwaltung nur über `pct enter/exec` und die UI; kein
+  `openssh-server` im Container installieren.
+- **Cowrie-Vordergrund:** Cowrie 3.1.12 kennt kein `cowrie start -n`; die Unit
+  nutzt `COWRIE_STDOUT=yes` und legt `venvs/cowrie/bin` in den `PATH` (Cowrie
+  startet `twistd` per `execvp`).
+- **HTTP/HTTPS-Köder:** OpenCanary loggt HTTP nur auf `/index.html`; deshalb
+  übernimmt der eigene Decoy im Backend die Ports 80/443 (OpenCanary-`http`/`https`
+  sind deaktiviert) und protokolliert jeden Pfad. HTTPS nutzt das bei der
+  Installation erzeugte Self-Signed-Zertifikat unter `/etc/ssl/opencanary/`.
+- **Storage voll:** `local-lvm` ist auf manchen Hosts > 90 % belegt; der Installer
+  prüft freien Platz (Disk + 1 GB Reserve) und weicht automatisch auf einen
+  Storage mit genug Platz aus (z. B. `local`), mit Warnung im Log. Explizit
+  wählbar per `--storage NAME`.
 - **DNS im CT:** Der Installer prüft die Auflösung dreimal und setzt bei Bedarf
   Fallback-Nameserver + DHCP-Hook (wie in den anderen Proxmox-Projekten).
 - **FRITZ!Box & VLAN:** Wenn kein eigenes DMZ-VLAN möglich ist, unbedingt die
@@ -263,22 +289,51 @@ Service); Downloads liegen unter
 
 ## Tests & Entwicklungsstand
 
+**Automatisiert:**
+
 - **Backend/Python:** `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q tests`
-  → **26/26 grün** (Parser Cowrie/OpenCanary, ARTEX-Heuristik,
+  → **29/29 grün** (Parser Cowrie/OpenCanary/HTTP-Köder, ARTEX-Heuristik,
   Collector-Offsets/Dedupe/Retention, Alert-Digest/Sofortalarm, komplette
-  REST-API inkl. Auth, Filter, Exporte, Einstellungen).
-- **Installer:** `bash harness/run.sh` → **160/160 Checks grün** (Mock-pct/
+  REST-API inkl. Auth, Filter, Exporte, Einstellungen, HTTP-Köder-Server inkl.
+  Credentials/Basic-Auth).
+- **Installer:** `bash harness/run.sh` → **176/176 Checks grün** (Mock-pct/
   pveam/pvesm/pvesh/qm/curl: Help, Validierung, Happy Path, Storage-/Template-
-  Wahl, Idempotenz, `--force`, Update mit Port-/Passwort-Erhalt, Status,
-  Uninstall, DNS-Fallback, Fehlerkette, Health-/Service-Fehler).
+  Wahl inkl. Voll-Fallback, Idempotenz, `--force`, Update mit Port-/Passwort-
+  Erhalt, Status, Uninstall, DNS-Fallback, Fehlerkette, Health-/Service-Fehler).
 - **UI:** Playwright-Smoke-Test gegen lokalen uvicorn (Login, Übersicht,
   Ereignisse inkl. Detail-Modal, Angreiferprofil, Einstellungen, Mobile-
   390-px-Overflow = 0) – bestanden.
-- **Echter Proxmox-Lauf (Installation, Cowrie-/OpenCanary-Start im CT,
-  `pct reboot`-Test):** in dieser Session **nicht** real ausgeführt – die
-  Mock-Harness prüft den Host-Installer, nicht den echten Distro-Start der
-  Köder-Dienste. Vor Produktivnutzung einmal auf einem Test-CT durchlaufen
-  lassen und `systemctl status` / Logs prüfen.
+
+**Echter Lauf auf ProxSmartHome (17.12.2026):**
+
+- Host: **Proxmox VE 9.1.1** (Kernel 6.17.2), Installer per GitHub-One-Liner
+  (v1.0.4). CT **210 (`honeypot`)**, 2 vCPU / 2048 MB / 8 GB auf `local`
+  (Auto-Fallback, weil `local-lvm` nur ~4 GB frei hatte), Debian 12,
+  IP `10.120.1.93`, UI-Port 8785.
+- **Installation** nach den unten dokumentierten Fixes erfolgreich; **`--update`**
+  mehrfach erfolgreich (Port, UI-Passwort, Daten blieben erhalten); **`--status`**
+  grün; **Reboot-Test** (`pct reboot 210`, `onboot=1`): alle drei Services,
+  alle 12 Köder-Ports und `/health` waren nach wenigen Sekunden wieder aktiv.
+- **Echte Köder-Treffer** erzeugt und per API/SQLite/UI geprüft:
+  - OpenCanary: Redis `FLUSHALL` → `redis_command` (high)
+  - Cowrie: Telnet `root / admin123` → `login_success` (high), `uname -a` →
+    `command` (high); SSH-Banner/Bannererkennung & Port 22 sauber
+  - Eigener HTTP/HTTPS-Köder: `GET /.env` mit `artex-enrich/1.0` →
+    `http_request` + ARTEX-Hinweis; `GET /wp-login.php`; `HTTPS GET /admin`
+    mit `norma/0.4`; `POST /index.html` mit Zugangsdaten → `login_failed`
+    (medium); `PUT /api-test` → `http_method` (405)
+- UI-Smoke-Test (Playwright) gegen die echte Instanz (`http://10.120.1.93:8785`)
+  bestanden (Login, Übersicht, Ereignisse, Angreifer, Einstellungen, 0 Fehler).
+- Testdaten/-logs wurden danach geleert; die Instanz läuft sauber weiter.
+- **Nicht real getestet:** `--uninstall` (nur Mock-Harness), Zustellung an einen
+  echten ntfy-/Home-Assistant-Kanal (Endpoint/Testlogik getestet), Router-
+  Portfreigaben und Proxmox-Firewall-Isolation (bewusst nicht automatisch
+  geändert, siehe [Sicherheit](#sicherheit--isolation-wichtig)).
+- **Beim echten Lauf gefundene und behobene Probleme:** `apt` ohne
+  `--no-install-recommends` zog hunderte Pakete; `local-lvm` (95 % belegt)
+  wurde trotzdem gewählt; Cowrie 3.1.12 lehnt `start -n` ab (Vordergrund über
+  `COWRIE_STDOUT=yes`, `twistd` braucht venv-`PATH`); Template-`sshd` belegte
+  Port 22; OpenCanary-HTTP loggte nur `/index.html` → eigener HTTP/HTTPS-Köder.
 
 ## Projektstruktur
 
