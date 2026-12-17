@@ -1286,7 +1286,7 @@ do_status() {
     else
       warn "Web-UI:     HTTP-Code ${code:-unbekannt} von http://${ip}:${port}"
     fi
-    info "Passwort:   im Container: pct exec ${ct_id} -- grep HONEYPOT_UI_PASSWORD /opt/honeypot-server/.env.runtime"
+    info "Passwort:   im Container: pct exec ${ct_id} -- cat /root/honeypot-server-login.txt"
   else
     warn "Container hat keine IP (läuft er?)."
   fi

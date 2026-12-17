@@ -330,7 +330,12 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/HoneyPotS
   einfachste Variante: `vzdump 250`.
 - **Monitoring:** `/health` in Uptime-Kuma/Home Assistant überwachen; die
   Alert-Zustellung regelmäßig per Testalarm prüfen.
-- **UI-Passwort ändern:**
+- **UI-Passwort ändern:** am einfachsten per Update (schreibt `.env.runtime` und
+  Login-Datei neu):
+  ```bash
+  bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/HoneyPotServer/main/install/honeypot.sh)" --update --id 250 --ui-password 'NeuesPasswort123'
+  ```
+  Oder manuell beide Dateien anpassen und neu starten:
   ```bash
   pct exec 250 -- sed -i 's|^HONEYPOT_UI_PASSWORD=.*|HONEYPOT_UI_PASSWORD=NeuesPasswort123|' /opt/honeypot-server/.env.runtime
   pct exec 250 -- sed -i 's|^UI-Passwort: .*|UI-Passwort: NeuesPasswort123|' /root/honeypot-server-login.txt
