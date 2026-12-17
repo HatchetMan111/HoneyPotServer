@@ -100,6 +100,7 @@ class Collector:
         sources = (
             ("cowrie", config.cowrie_log_path()),
             ("opencanary", config.opencanary_log_path()),
+            ("http", config.http_decoy_log_path()),
         )
         for source, path in sources:
             result = self._read_new_lines(con, path)

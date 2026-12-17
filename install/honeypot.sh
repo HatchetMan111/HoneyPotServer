@@ -29,7 +29,7 @@
 set -Eeuo pipefail
 
 # ── Defaults / Metadaten ────────────────────────────────────────────────────
-INSTALLER_VERSION="1.0.3"
+INSTALLER_VERSION="1.0.4"
 APP_NAME="HoneyPotServer"
 APP_SLUG="honeypot-server"
 CT_HOSTNAME_DEFAULT="honeypot"
@@ -840,6 +840,11 @@ HONEYPOT_DATA=/var/lib/honeypot-server
 HONEYPOT_COWRIE_LOG=/var/lib/honeypot-server/cowrie/var/log/cowrie/cowrie.json
 HONEYPOT_OPENCANARY_LOG=/var/lib/honeypot-server/opencanary.log
 HONEYPOT_COWRIE_DOWNLOADS=/var/lib/honeypot-server/cowrie/var/lib/cowrie/downloads
+HONEYPOT_HTTP_DECOY_ENABLED=1
+HONEYPOT_HTTP_DECOY_PORTS=80,443
+HONEYPOT_HTTP_DECOY_LOG=/var/lib/honeypot-server/http-decoy.jsonl
+HONEYPOT_HTTP_DECOY_CERT=/etc/ssl/opencanary/opencanary.pem
+HONEYPOT_HTTP_DECOY_KEY=/etc/ssl/opencanary/opencanary.key
 HONEYPOT_UI_PASSWORD=${UI_PASSWORD}
 HONEYPOT_ALERT_URLS=${ALERT_URL}
 HONEYPOT_RETENTION_DAYS=30

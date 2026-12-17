@@ -232,6 +232,142 @@ def test_collector_cleanup(tmp_env, db_con):
     assert [row["source_ip"] for row in remaining] == ["203.0.113.2"]
 
 
+# ── HTTP-Decoy ──────────────────────────────────────────────────────────────
+def test_http_decoy_build_event_and_creds(tmp_env):
+    import base64
+
+    import http_decoy
+
+    event = http_decoy.build_event(
+        client_ip="198.51.100.9",
+        client_port=40000,
+        server_port=80,
+        tls=False,
+        method="POST",
+        path="/wp-login.php",
+        headers={
+            "Host": "honeypot.local",
+            "User-Agent": "artex-enrich/1.0",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body=b"username=admin&password=secret",
+    )
+    assert event["action"] == "login_failed"
+    assert event["severity"] == "medium"
+    assert event["username"] == "admin"
+    assert event["password"] == "secret"
+    assert event["url"] == "/wp-login.php"
+    assert event["user_agent"] == "artex-enrich/1.0"
+    assert "Host: honeypot.local" in event["message"]
+    lead, reason = artex.annotate_event(event)
+    assert lead is True and "artex-enrich/" in (reason or "")
+
+    basic = http_decoy.build_event(
+        client_ip="198.51.100.10",
+        client_port=40001,
+        server_port=443,
+        tls=True,
+        method="GET",
+        path="/admin?user=bob&pass=pw123",
+        headers={
+            "Host": "honeypot.local",
+            "Authorization": "Basic " + base64.b64encode(b"alice:pw456").decode(),
+        },
+        body=b"",
+    )
+    assert basic["service"] == "https"
+    assert basic["username"] == "bob"
+    assert basic["password"] == "pw123"
+
+    basic_only = http_decoy.build_event(
+        client_ip="198.51.100.11",
+        client_port=40002,
+        server_port=443,
+        tls=True,
+        method="GET",
+        path="/",
+        headers={"Authorization": "Basic " + base64.b64encode(b"carol:pw789").decode()},
+        body=b"",
+    )
+    assert basic_only["username"] == "carol"
+    assert basic_only["password"] == "pw789"
+    assert basic_only["action"] == "login_failed"
+
+    plain = http_decoy.build_event(
+        client_ip="198.51.100.12",
+        client_port=40003,
+        server_port=80,
+        tls=False,
+        method="GET",
+        path="/.env",
+        headers={"Host": "x", "User-Agent": "curl/8"},
+        body=b"",
+    )
+    assert plain["action"] == "http_request"
+    assert plain["severity"] == "low"
+    assert plain["username"] is None
+
+    put = http_decoy.build_event(
+        client_ip="198.51.100.13",
+        client_port=40004,
+        server_port=80,
+        tls=False,
+        method="PUT",
+        path="/x",
+        headers={},
+        body=b"",
+    )
+    assert put["action"] == "http_method"
+
+
+def test_http_decoy_server_logs_and_collector_parses(tmp_env, db_con):
+    import threading
+    import urllib.error
+    import urllib.request
+
+    import http_decoy
+
+    con = db_con
+    server = http_decoy.create_server("127.0.0.1", 0, tls=False)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/.env",
+            headers={"User-Agent": "artex-enrich/1.0", "Host": "honeypot.local"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            assert response.status == 200
+            assert b"Administration" in response.read()
+
+        post = urllib.request.Request(
+            f"http://127.0.0.1:{port}/index.html",
+            data=b"username=root&password=toor",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(post, timeout=5)
+            raise AssertionError("POST hätte 401 liefern müssen")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401
+            exc.read()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    col = collector.Collector()
+    events = col.poll_once(con)
+    assert len(events) == 2
+    by_action = {event["action"]: event for event in events}
+    assert by_action["http_request"]["url"] == "/.env"
+    assert by_action["http_request"]["artex_lead"] is True
+    assert by_action["login_failed"]["username"] == "root"
+    assert by_action["login_failed"]["password"] == "toor"
+    assert by_action["login_failed"]["service"] == "http"
+
+
 # ── Alerts ──────────────────────────────────────────────────────────────────
 def test_format_event_alert_contains_who_and_what():
     event = _event(

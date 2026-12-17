@@ -17,6 +17,10 @@ DEFAULT_PORT = 8785
 DEFAULT_COWRIE_LOG = "/var/lib/honeypot-server/cowrie/var/log/cowrie/cowrie.json"
 DEFAULT_OPENCANARY_LOG = "/var/lib/honeypot-server/opencanary.log"
 DEFAULT_COWRIE_DOWNLOADS = "/var/lib/honeypot-server/cowrie/var/lib/cowrie/downloads"
+DEFAULT_HTTP_DECOY_LOG = "/var/lib/honeypot-server/http-decoy.jsonl"
+DEFAULT_HTTP_DECOY_PORTS = "80,443"
+DEFAULT_HTTP_DECOY_CERT = "/etc/ssl/opencanary/opencanary.pem"
+DEFAULT_HTTP_DECOY_KEY = "/etc/ssl/opencanary/opencanary.key"
 
 
 def _path(name: str, default: str) -> Path:
@@ -55,6 +59,38 @@ def opencanary_log_path() -> Path:
 
 def cowrie_downloads_dir() -> Path:
     return _path("HONEYPOT_COWRIE_DOWNLOADS", DEFAULT_COWRIE_DOWNLOADS)
+
+
+def http_decoy_log_path() -> Path:
+    return _path("HONEYPOT_HTTP_DECOY_LOG", DEFAULT_HTTP_DECOY_LOG)
+
+
+def http_decoy_enabled() -> bool:
+    return os.environ.get("HONEYPOT_HTTP_DECOY_ENABLED", "1") != "0"
+
+
+def http_decoy_ports() -> list[int]:
+    raw = os.environ.get("HONEYPOT_HTTP_DECOY_PORTS", DEFAULT_HTTP_DECOY_PORTS)
+    ports: list[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            number = int(part)
+        except ValueError:
+            continue
+        if 1 <= number <= 65535 and number not in ports:
+            ports.append(number)
+    return ports
+
+
+def http_decoy_cert() -> Path:
+    return _path("HONEYPOT_HTTP_DECOY_CERT", DEFAULT_HTTP_DECOY_CERT)
+
+
+def http_decoy_key() -> Path:
+    return _path("HONEYPOT_HTTP_DECOY_KEY", DEFAULT_HTTP_DECOY_KEY)
 
 
 def seed_alert_urls() -> list[str]:

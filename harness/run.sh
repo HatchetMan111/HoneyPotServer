@@ -560,6 +560,8 @@ assert_fcontains "$STATE/pushed/setup-inner.sh" "openssl req -x509 -newkey rsa:2
 assert_fcontains "$STATE/pushed/setup-inner.sh" "systemctl enable honeypot-opencanary honeypot-cowrie honeypot-server"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "HONEYPOT_UI_PASSWORD"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "HONEYPOT_ALERT_URLS"
+assert_fcontains "$STATE/pushed/setup-inner.sh" "HONEYPOT_HTTP_DECOY_PORTS=80,443"
+assert_fcontains "$STATE/pushed/setup-inner.sh" "HONEYPOT_HTTP_DECOY_LOG="
 assert_fcontains "$STATE/pushed/setup-inner.sh" "useradd --system"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "UPSTREAM_TARBALL_URL"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "ssh.socket ssh.service"

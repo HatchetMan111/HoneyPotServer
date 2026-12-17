@@ -20,6 +20,7 @@ import alerts
 import collector
 import config
 import db
+import http_decoy
 
 SESSION_DAYS = 7
 LOGIN_WINDOW_SECONDS = 300
@@ -43,9 +44,11 @@ async def lifespan(_app: FastAPI):
             daemon=True,
         )
         thread.start()
+    decoy_servers = http_decoy.start_decoy_servers()
     try:
         yield
     finally:
+        http_decoy.stop_decoy_servers(decoy_servers)
         stop_event.set()
         if thread is not None:
             thread.join(timeout=5)

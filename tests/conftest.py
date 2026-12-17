@@ -21,6 +21,8 @@ def tmp_env(tmp_path, monkeypatch):
     monkeypatch.setenv("HONEYPOT_COWRIE_LOG", str(tmp_path / "cowrie.json"))
     monkeypatch.setenv("HONEYPOT_OPENCANARY_LOG", str(tmp_path / "opencanary.log"))
     monkeypatch.setenv("HONEYPOT_COWRIE_DOWNLOADS", str(downloads))
+    monkeypatch.setenv("HONEYPOT_HTTP_DECOY_ENABLED", "0")
+    monkeypatch.setenv("HONEYPOT_HTTP_DECOY_LOG", str(tmp_path / "http-decoy.jsonl"))
     monkeypatch.setenv("HONEYPOT_RETENTION_DAYS", "30")
     monkeypatch.setenv("HONEYPOT_PAYLOAD_RETENTION_DAYS", "7")
     return {

@@ -16,6 +16,7 @@ from typing import Any
 
 IGNORED_COWRIE_EVENTS = {
     "cowrie.session.closed",
+    "cowrie.log.closed",
     "cowrie.client.kex",
     "cowrie.client.fingerprint",
     "cowrie.client.size",
@@ -364,6 +365,32 @@ def parse_opencanary(obj: dict) -> dict | None:
     return event
 
 
+def parse_http_decoy(obj: dict) -> dict | None:
+    """Parst eine Zeile aus dem eigenen HTTP/HTTPS-Köder-Log."""
+    source_ip = _s(obj.get("source_ip"))
+    if not source_ip:
+        return None
+    event = _base(
+        _s(obj.get("service")) or "http",
+        _s(obj.get("action")) or "http_request",
+        _s(obj.get("severity")) or "low",
+        _s(obj.get("message"), 2000),
+    )
+    event.update(
+        {
+            "ts": _iso_utc(obj.get("ts")),
+            "source_ip": source_ip,
+            "source_port": _i(obj.get("source_port")),
+            "dest_port": _i(obj.get("dest_port")),
+            "username": _s(obj.get("username"), 500),
+            "password": _s(obj.get("password"), 500),
+            "url": _s(obj.get("url"), 2000),
+            "user_agent": _s(obj.get("user_agent"), 1000),
+        }
+    )
+    return event
+
+
 def parse_line(line: str, source: str | None = None) -> dict | None:
     """Parst eine JSON-Logzeile. Liefert None bei Leerzeilen/Fehlern."""
     raw = (line or "").strip()
@@ -380,6 +407,8 @@ def parse_line(line: str, source: str | None = None) -> dict | None:
         event = parse_cowrie(obj)
     elif source == "opencanary" or (source is None and "logtype" in obj):
         event = parse_opencanary(obj)
+    elif source == "http" or (source is None and "action" in obj and "source_ip" in obj):
+        event = parse_http_decoy(obj)
     else:
         return None
     if event is None:

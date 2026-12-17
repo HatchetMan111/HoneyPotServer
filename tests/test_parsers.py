@@ -88,10 +88,44 @@ def test_cowrie_ignored_and_invalid():
     assert parsers.parse_line(
         _line({"eventid": "cowrie.session.closed", "src_ip": "203.0.113.7"}), "cowrie"
     ) is None
+    assert parsers.parse_line(
+        _line({"eventid": "cowrie.log.closed", "src_ip": "203.0.113.7"}), "cowrie"
+    ) is None
     assert parsers.parse_line(_line({"eventid": "cowrie.session.connect"}), "cowrie") is None
     assert parsers.parse_line("kein json", "cowrie") is None
     assert parsers.parse_line("", "cowrie") is None
     assert parsers.parse_line("[]", "cowrie") is None
+
+
+def test_http_decoy_line_parsing():
+    line = _line(
+        {
+            "ts": "2026-12-17T18:40:00Z",
+            "source_ip": "198.51.100.33",
+            "source_port": 41000,
+            "dest_port": 80,
+            "service": "http",
+            "action": "login_failed",
+            "severity": "medium",
+            "username": "admin",
+            "password": "secret",
+            "url": "/wp-login.php",
+            "user_agent": "norma/0.4",
+            "message": "POST /wp-login.php · Login-Versuch: admin / secret",
+        }
+    )
+    event = parsers.parse_line(line, "http")
+    assert event is not None
+    assert event["source_ip"] == "198.51.100.33"
+    assert event["service"] == "http"
+    assert event["action"] == "login_failed"
+    assert event["username"] == "admin"
+    assert event["password"] == "secret"
+    assert event["url"] == "/wp-login.php"
+    assert event["user_agent"] == "norma/0.4"
+    lead, reason = artex.annotate_event(event)
+    assert lead is True and "norma/" in (reason or "")
+    assert parsers.parse_line(_line({"action": "http_request"}), "http") is None
 
 
 def test_opencanary_http_get_with_artex_ua():

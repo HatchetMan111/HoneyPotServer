@@ -11,6 +11,8 @@ Group=honeypot
 WorkingDirectory=/opt/honeypot-server/app
 EnvironmentFile=/opt/honeypot-server/.env.runtime
 Environment=PYTHONUNBUFFERED=1
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ExecStart=/opt/honeypot-server/.venv/bin/python -m uvicorn main:app --host 0.0.0.0 --port ${HONEYPOT_PORT}
 Restart=always
 RestartSec=5
