@@ -1,0 +1,301 @@
+# 🍯 HoneyPotServer (HonigWacht) – Honeypot-LXC für Proxmox
+
+Ein-Klick-Installer für einen **unprivilegierten LXC-Container** auf Proxmox VE,
+der Köder-Dienste im Netz anbietet, Angriffe aufzeichnet und per Push meldet:
+**wer** (Quell-IP) **was** (Dienst, Zugangsdaten, Befehle, HTTP-Pfade,
+Payloads) versucht hat – inklusive **ARTEX-Hinweisen** für autonome
+LLM-Angreifer. Konzept und Bewertung: [`docs/KONZEPT.md`](docs/KONZEPT.md).
+
+> **Ehrliche Einordnung:** Ein Honeypot fängt keine Einbrecher im echten LAN –
+> er zeigt nur, was Angreifer mit den Ködern machen. Über einen privaten
+> Heimanschluss kommt überwiegend Standard-Rauschen (SSH-Bruteforce, Web-Scans).
+> ARTEX ist kein selbstständig durchs Internet ziehendes Botnetz, sondern ein
+> LLM-gesteuerter Pentest-Agent, den jemand gezielt auf ein Ziel ansetzt.
+> Die Erkennungsmerkmale (User-Agents `artex-enrich/1.0`, `norma/0.4` sowie
+> mehrstufiges Verhalten) sind **nur Indizien, kein Beweis**. Wer echte
+> Einbrüche in eigene Dienste erkennen will, braucht zusätzlich Logs/IDS
+> (CrowdSec, Fail2ban, Suricata, Wazuh …).
+
+## Community-Scripts-Check
+
+`community-scripts/ProxmoxVE` hat **kein** Honeypot-/OpenCanary-/Cowrie-Script
+(Stand 17.12.2026: nur `ct/wazuh.sh`, ein anderes Thema). Deshalb dieses eigene
+Projekt im Community-Scripts-Stil. **Kein Docker** – Cowrie und OpenCanary
+laufen nativ in Python-venvs.
+
+## Schnellstart (auf dem Proxmox-Host als root)
+
+```bash
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/HoneyPotServer/main/install/honeypot.sh)"
+```
+
+Mit Optionen direkt hinter dem schließenden Anführungszeichen:
+
+```bash
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/HoneyPotServer/main/install/honeypot.sh)" \
+  --id 250 --memory 2048 --rootfs 8 --ip 10.120.1.250/24 --gateway 10.120.1.1 \
+  --alert-url ntfy://ntfy.sh/mein-geheimes-thema
+```
+
+**Was das Script tut:**
+
+1. lädt das Debian-12/13-Template (12 bevorzugt, sonst 13), legt einen
+   **unprivilegierten** LXC an (Standard: 2 vCPU, 2048 MB RAM, 8 GB Disk,
+   Thin-Pool bevorzugt, `onboot=1`).
+2. installiert im Container Python-venvs für HoneyPotServer, **Cowrie** und
+   **OpenCanary**, baut das React/Vite-Frontend einmalig mit `npm ci && npm run build`.
+3. initialisiert Cowrie (`cowrie init`), schreibt die Köder-Configs
+   (`/var/lib/honeypot-server/cowrie/etc/cowrie.cfg`, `/etc/opencanaryd/opencanary.conf`),
+   erzeugt ein Self-Signed-Zertifikat für den HTTPS-Köder.
+4. richtet die systemd-Units `honeypot-server`, `honeypot-cowrie` und
+   `honeypot-opencanary` ein (eigener Systemuser `honeypot`, `Restart=always`).
+5. prüft `/health` (HTTP 200), alle drei Services und die Erreichbarkeit vom Host.
+6. gibt URL, UI-Passwort, CT-ID, Portliste und nächste Schritte aus.
+
+**Schritt für Schritt nach dem Paste:** Abfragen (Enter = Standard) → Template →
+CT-Erstellung → Pakete/venvs/Frontend-Build im CT (dauert einige Minuten) →
+Köder-Dienste starten → Verifikation → Zusammenfassung mit UI-Passwort.
+Danach: UI öffnen, Alert-URL setzen, im Router nur die gewünschten Köder-Ports
+auf die CT-IP weiterleiten (siehe [Sicherheit](#sicherheit--isolation-wichtig)).
+
+## Ressourcen
+
+| Lastprofil | vCPU | RAM | Disk |
+|---|---|---|---|
+| Standard (dieses Projekt: Collector + Cowrie + OpenCanary + UI) | 2 | 2048 MB | 8 GB |
+| Knapp (wenig Traffic, `--memory 1024 --rootfs 6`) | 1 | 1024 MB | 6 GB |
+| Mehr Logs/Payloads | 2 | 2048 MB | 12–16 GB |
+
+Swap-Default: 512 MB (Puffer für den einmaligen npm-Build).
+
+## Optionen
+
+```bash
+bash -c "$(wget -qLO - .../install/honeypot.sh)" --id 250 --port 8785
+```
+
+| Option | Default | Bedeutung |
+|---|---|---|
+| `--id ID` | nächste freie ID (`pvesh nextid`) | Container-ID (prüft `pct` **und** `qm`) |
+| `--hostname NAME` | `honeypot` | CT-Hostname |
+| `--storage NAME` | automatisch | Rootfs-Storage; **Thin-Pools** (`lvmthin`, `zfspool`, `btrfs`) vor `dir`/`lvm` |
+| `--rootfs GB` | 8 | Disk-Größe |
+| `--cores N` | 2 | vCPUs |
+| `--memory MB` | 2048 | RAM |
+| `--swap MB` | 512 | Swap |
+| `--bridge BR` | `vmbr0` | Linux-Bridge |
+| `--ip CIDR` | DHCP | statische IP, z. B. `--ip 10.120.1.250/24` |
+| `--gateway GW` | – | Gateway (nur mit `--ip`) |
+| `--password PW` | generiert | Root-Passwort des CTs |
+| `--privileged` | unprivileged | Privileged Container (nicht empfohlen) |
+| `--force` | – | vorhandenen CT gleichen Hostnamens löschen + neu anlegen |
+| `--port PORT` | 8785 | Web-UI/API-Port (≥ 1024) |
+| `--alert-url URL` | – | Apprise-URL für Alerts (weitere in der UI) |
+| `--ui-password PW` | generiert | UI-Passwort (min. 8 Zeichen, keine Leerzeichen) |
+| `--update` | – | Code + Frontend neu bauen, **Daten bleiben** |
+| `--uninstall` | – | CT stoppen + löschen (**Daten gehen verloren**) |
+| `--status` | – | CT-/Service-/Version-/HTTP-Status |
+| `--non-interactive`, `--yes` | – | keine Rückfragen (Defaults + Env-Vars) |
+| `--debug` | – | vollständiges `bash -x`-Trace |
+
+Umgebungsvariablen: `CTID CPU RAM DISK SWAP UNPRIV BRIDGE STATIC_IP GATEWAY
+STORAGE CT_PASSWORD PORT ALERT_URL UI_PASSWORD`.
+
+## Was im Container läuft
+
+| Komponente | Aufgabe | Ports |
+|---|---|---|
+| **Cowrie** (venv, User `honeypot`) | SSH-/Telnet-Honeypot mit Shell-Emulation: Login-Versuche, Befehle, Session-TTY-Logs, Uploads/Downloads (werden **nie ausgeführt**) | 22 (SSH), 23 (Telnet) |
+| **OpenCanary** (venv, droppt von root auf `honeypot`) | Low-Interaction-Köder | 21 FTP · 80 HTTP · 443 HTTPS · 1433 MSSQL · 3306 MySQL · 3389 RDP · 5900 VNC · 6379 Redis · 27017 MongoDB |
+| **HoneyPotServer** (FastAPI + SQLite + React-UI) | Collector (tailt JSON-Logs), Normalisierung, ARTEX-Heuristik, Alerts, REST-API, Web-UI | 8785 (nur LAN/VPN!) |
+| **Alert-Dispatcher** | Apprise: ntfy, Telegram, E-Mail, Gotify, Discord, Webhook … | ausgehend |
+
+Dateien im Container:
+
+- App/Code: `/opt/honeypot-server` (Daten bleiben bei `--update`)
+- Datenbank, Logs, Payloads: `/var/lib/honeypot-server` (SQLite `honeypot.sqlite3`,
+  OpenCanary-Log, Cowrie-State inkl. Downloads)
+- Runtime-Env: `/opt/honeypot-server/.env.runtime` (enthält `HONEYPOT_UI_PASSWORD`)
+- Units: `honeypot-server.service`, `honeypot-cowrie.service`, `honeypot-opencanary.service`
+
+Der Container hat **kein** Admin-SSH: Verwaltung über `pct enter/exec` auf dem
+Host oder die Web-UI. Port 22 gehört Cowrie.
+
+### Web-UI
+
+- **Login** mit UI-Passwort (`HONEYPOT_UI_PASSWORD`, beim Install generiert).
+- **Übersicht:** Ereignisse gesamt/24 h, Angreifer-IPs, ARTEX-Hinweise,
+  Stunden-Timeline, Dienste-Verteilung, Top-Angreifer, letzte Ereignisse.
+- **Ereignisse:** Suche (IP, Benutzer, Befehl, URL, UA), Filter (Dienst,
+  Schwere, Zeitraum, nur ARTEX-Hinweise), Detailansicht mit Rohdaten-JSON,
+  CSV-Export, Pagination, Auto-Refresh.
+- **Angreifer:** aggregierte IP-Liste, Profil mit Top-Benutzernamen,
+  Dienste-Verteilung und Ereignissen; Export einer IP-Liste (ab N Ereignissen).
+- **Einstellungen:** Alert-URLs (Apprise), Sofortalarm-Schwelle
+  (high/medium/low), Digest-Intervall, Aufbewahrung, Testalarm, Alarm-Protokoll.
+
+### ARTEX-Hinweise
+
+Zwei Stufen, beide nur als Indiz markiert (`ARTEX-Hinweis`-Badge, Filter):
+
+1. **User-Agent-Fingerprint:** `artex-enrich/`, `norma/`,
+   `artex-selfupdate` in HTTP-User-Agent bzw. Logdaten.
+2. **Verhaltens-Korrelation:** mindestens 3 Ereignisse über mindestens 2
+   Dienste derselben IP innerhalb von 10 Minuten → alle Ereignisse dieser IP
+   im Fenster werden markiert.
+
+Betreiber können User-Agents ändern; `norma/` wird auch von anderen
+norma-basierten Tools benutzt. Deshalb nie als Attribution behandeln.
+
+## Benachrichtigungen (Apprise)
+
+Eine Apprise-URL pro Zeile in der UI unter **Einstellungen** oder beim Install
+per `--alert-url`:
+
+- **ntfy:** `ntfy://ntfy.sh/mein-geheimes-thema`
+- **E-Mail:** `mailto://user:pass@gmail.com`
+- **Telegram:** `tgram://bot-token/chat-id` (Apprise-Schema)
+- **Webhook:** `json://192.168.1.20:8080/hook`
+
+Verhalten: **Sofortalarm** ab gewählter Schwere (Default `high`: Login
+akzeptiert, Befehle, Uploads/Downloads, destruktive Redis-Befehle);
+**Digest** für leichtere Ereignisse alle X Minuten (Default 10, gruppiert nach
+IPs/Diensten); **Testalarm** in der UI. URLs/Tokens werden in Protokollen
+maskiert. Die Zustellung läuft direkt aus dem Container (Egress beachten).
+
+## Sicherheit & Isolation (WICHTIG)
+
+Der Container ist absichtlich exponiert – bitte **nicht** einfach ins LAN
+stellen und alle Ports freigeben:
+
+1. **Keine echten Zugangsdaten, keine Host-Mounts, keine SSH-Keys, kein
+   Proxmox-API-Token** im Container. Kein Hoch-Interaktions-Modus (kein QEMU,
+   kein Proxy-Modus) – Cowrie/OpenCanary sind Emulatoren und geben keine echte
+   Shell. Payloads werden nur gespeichert und nach `payload_retention_days`
+   (Default 7) gelöscht, nie ausgeführt.
+2. **Netz-Isolation:** Ideal ist eine eigene Bridge/VLAN/SDN ohne Route ins LAN
+   (DMZ). Ist das mit der FRITZ!Box als Router nicht umsetzbar, mindestens die
+   **Proxmox-Firewall** am CT aktivieren (`pct set <CTID> --firewall 1` bzw.
+   GUI: CT → Firewall):
+   - **eingehend:** nur gewünschte Köder-Ports erlauben; UI-Port 8785 **nur**
+     von der Admin-IP/VPN, **nie** aus dem Internet;
+   - **ausgehend:** Default DROP; Zugriff aufs LAN (`10.120.1.0/24`) außer
+     admin-IP und gewünschtem Alert-Ziel (z. B. Apprise-Hub/HA) blockieren;
+     Internet nur für Updates/Alerts erlauben (oder ganz sperren, dann müssen
+     Alerts über ein erlaubtes Ziel laufen).
+3. **Router-Portfreigaben:** nur die Köder-Ports auf die CT-IP weiterleiten,
+   die wirklich gewünscht sind – Empfehlung für den Start: SSH 22, HTTP 80,
+   optional 443/3306/6379. Port 25 wird von vielen Providern blockiert und ist
+   nicht konfiguriert. UI 8785 und Admin-Zugänge **nicht** freigeben.
+4. **Kein Hackback:** kein aktives Gegen-scannen, kein Ausnutzen von
+   Gegenlücken, keine Vergeltung – nur protokollieren und lokal blockieren.
+5. **Updates:** Image/Pakete aktuell halten (`--update` baut Code/Frontend neu,
+   installiert die aktuellen PyPI-Versionen von Cowrie/OpenCanary und legt die
+   Configs neu aus; Daten bleiben). Bei Sicherheitslücken in Cowrie/OpenCanary
+   hilft nur ein Update – oder den CT isolieren.
+6. **Backups:** vor der Installation Snapshot/Backup der bestehenden CTs/VMs
+   bzw. der PVE-Konfiguration machen. Der Honeypot-CT selbst braucht keine
+   Backups (Daten sind entbehrlich), außer man will Logs archivieren.
+7. **Recht/Datenschutz (keine Rechtsberatung):** Das Protokollieren von
+   Angreifer-IPs und -Versuchen zum Zweck der Netzsicherheit ist regelmäßig
+   über berechtigtes Interesse (Art. 6 Abs. 1 lit. f DSGVO) bzw. § 32 BDSG
+   argumentierbar. Datenminimierung beachten, Zugriff schützen, feste
+   Löschfrist setzen (`retention_days`, Default 30), keine Rohdaten
+   veröffentlichen, keine Köder, die Unbeteiligte zu Straftaten verleiten.
+
+## Betrieb
+
+```bash
+# Update (Code + Frontend + venv-Pakete neu, Daten/DB bleiben)
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/HoneyPotServer/main/install/honeypot.sh)" --update --id <CTID>
+
+# Status
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/HoneyPotServer/main/install/honeypot.sh)" --status --id <CTID>
+
+# Deinstallieren (löscht CT und alle Daten; --yes überspringt Rückfrage)
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/HoneyPotServer/main/install/honeypot.sh)" --uninstall --id <CTID>
+```
+
+Nützliche Befehle im Betrieb:
+
+```bash
+pct enter <CTID>                                                   # Konsole
+pct exec <CTID> -- journalctl -u honeypot-server -f                # Collector/API/UI
+pct exec <CTID> -- journalctl -u honeypot-cowrie -f                # SSH/Telnet-Köder
+pct exec <CTID> -- journalctl -u honeypot-opencanary -f            # Low-Interaction-Köder
+pct exec <CTID> -- grep HONEYPOT_UI_PASSWORD /opt/honeypot-server/.env.runtime
+pct reboot <CTID>                                                  # Reboot-Test (onboot=1)
+```
+
+**UI-Passwort ändern:**
+
+```bash
+pct exec <CTID> -- sed -i 's|^HONEYPOT_UI_PASSWORD=.*|HONEYPOT_UI_PASSWORD=NeuesPasswort123|' /opt/honeypot-server/.env.runtime
+pct exec <CTID> -- systemctl restart honeypot-server
+```
+
+**Daten sichern:** `/var/lib/honeypot-server/honeypot.sqlite3` (Backup per
+`pct exec <CTID> -- sqlite3 ... ".backup ..."` oder Dateikopie bei gestopptem
+Service); Downloads liegen unter
+`/var/lib/honeypot-server/cowrie/var/lib/cowrie/downloads`.
+
+## Bekannte Stolpersteine (LXC)
+
+- **Ports < 1024:** Cowrie läuft als User `honeypot` und bekommt
+  `AmbientCapabilities=CAP_NET_BIND_SERVICE`; OpenCanary startet als root und
+  droppt per `--uid=honeypot --gid=honeypot`. Debian-Template mit systemd nötig.
+- **Kein Docker:** Cowrie/OpenCanary/Backend laufen nativ in venvs – das ist
+  Absicht (unprivilegierter LXC, weniger Angriffsfläche).
+- **Python ≥ 3.11** wird für Cowrie verlangt (Debian 12/13 erfüllen das);
+  Node ≥ 18 für den Vite-Build (Installer hebt ggf. auf Node 22 an).
+- **Kein Admin-SSH im CT:** Port 22 gehört Cowrie. Verwaltung nur über
+  `pct enter/exec` und die UI; kein `openssh-server` im Container installieren.
+- **DNS im CT:** Der Installer prüft die Auflösung dreimal und setzt bei Bedarf
+  Fallback-Nameserver + DHCP-Hook (wie in den anderen Proxmox-Projekten).
+- **FRITZ!Box & VLAN:** Wenn kein eigenes DMZ-VLAN möglich ist, unbedingt die
+  Proxmox-Firewall-Regeln aus [Sicherheit](#sicherheit--isolation-wichtig)
+  setzen – sonst kann ein kompromittierter Köder-CT seitlich ins LAN.
+- **Reboot-Test:** `pct config <CTID> | grep onboot` muss `1` zeigen;
+  `honeypot-*`-Services sind enabled.
+- **Logs wachsen:** OpenCanary rotiert (5×10 MB), Cowrie-Logs werden über die
+  Retention des Collectors nicht beschnitten – bei Dauerbetrieb Logrotate oder
+  Retention im Blick behalten.
+
+## Tests & Entwicklungsstand
+
+- **Backend/Python:** `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q tests`
+  → **26/26 grün** (Parser Cowrie/OpenCanary, ARTEX-Heuristik,
+  Collector-Offsets/Dedupe/Retention, Alert-Digest/Sofortalarm, komplette
+  REST-API inkl. Auth, Filter, Exporte, Einstellungen).
+- **Installer:** `bash harness/run.sh` → **160/160 Checks grün** (Mock-pct/
+  pveam/pvesm/pvesh/qm/curl: Help, Validierung, Happy Path, Storage-/Template-
+  Wahl, Idempotenz, `--force`, Update mit Port-/Passwort-Erhalt, Status,
+  Uninstall, DNS-Fallback, Fehlerkette, Health-/Service-Fehler).
+- **UI:** Playwright-Smoke-Test gegen lokalen uvicorn (Login, Übersicht,
+  Ereignisse inkl. Detail-Modal, Angreiferprofil, Einstellungen, Mobile-
+  390-px-Overflow = 0) – bestanden.
+- **Echter Proxmox-Lauf (Installation, Cowrie-/OpenCanary-Start im CT,
+  `pct reboot`-Test):** in dieser Session **nicht** real ausgeführt – die
+  Mock-Harness prüft den Host-Installer, nicht den echten Distro-Start der
+  Köder-Dienste. Vor Produktivnutzung einmal auf einem Test-CT durchlaufen
+  lassen und `systemctl status` / Logs prüfen.
+
+## Projektstruktur
+
+```
+HoneyPotServer/
+├── app/                 FastAPI-Backend: main.py, parsers.py, artex.py,
+│                        collector.py, alerts.py, db.py, config.py
+├── web/                 React/Vite-Frontend (baut nach app/static/)
+├── deploy/              systemd-Units, opencanary.conf, cowrie.cfg
+├── install/honeypot.sh  Host-Installer (One-Liner, Update/Status/Uninstall)
+├── harness/run.sh       Mock-Harness für den Installer
+├── tests/               pytest-Suite für Backend/API
+├── docs/KONZEPT.md      Konzept & Bewertung (Plannotator-reviewed)
+└── README.md
+```
+
+## Lizenz
+
+MIT – siehe [`LICENSE`](LICENSE). Cowrie (BSD-3-Clause) und OpenCanary
+(MIT/BSD – siehe Upstream) werden zur Laufzeit aus PyPI installiert.

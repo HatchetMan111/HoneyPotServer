@@ -1,0 +1,22 @@
+[Unit]
+Description=HoneyPotServer – OpenCanary Low-Interaction-Honeypot
+Documentation=https://github.com/HatchetMan111/HoneyPotServer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# opencanaryd startet als root (bindet Ports < 1024) und droppt per --uid/--gid
+# auf den Systemuser honeypot – die vom Upstream-Script genutzte Variante --dev
+# läuft im Vordergrund und ist damit systemd-tauglich.
+ExecStart=/opt/honeypot-server/venvs/opencanary/bin/opencanaryd --dev --uid=honeypot --gid=honeypot
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+Environment=HOME=/var/lib/honeypot-server
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

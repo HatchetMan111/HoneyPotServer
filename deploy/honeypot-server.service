@@ -1,0 +1,25 @@
+[Unit]
+Description=HoneyPotServer – Collector, API & Web-UI (HonigWacht)
+Documentation=https://github.com/HatchetMan111/HoneyPotServer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=honeypot
+Group=honeypot
+WorkingDirectory=/opt/honeypot-server/app
+EnvironmentFile=/opt/honeypot-server/.env.runtime
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/honeypot-server/.venv/bin/python -m uvicorn main:app --host 0.0.0.0 --port ${HONEYPOT_PORT}
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGINT
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
