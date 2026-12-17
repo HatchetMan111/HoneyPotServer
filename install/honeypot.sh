@@ -29,7 +29,7 @@
 set -Eeuo pipefail
 
 # ── Defaults / Metadaten ────────────────────────────────────────────────────
-INSTALLER_VERSION="1.0.1"
+INSTALLER_VERSION="1.0.2"
 APP_NAME="HoneyPotServer"
 APP_SLUG="honeypot-server"
 CT_HOSTNAME_DEFAULT="honeypot"
@@ -451,43 +451,67 @@ resolve_ct_id_or_die() {
   fi
 }
 
-# ── Storage: Thin-Pools zuerst, Host-Root vermeiden ─────────────────────────
+# ── Storage: Thin-Pools zuerst, Host-Root vermeiden, freien Platz prüfen ───
 select_storage() {
   CURRENT_STAGE="Storage-Auswahl"
-  local listing="" name="" type=""
+  local listing="" name="" type="" avail="" need_kib=""
   listing=$(pvesm status --content rootdir 2>/dev/null || true)
   if [[ -z "$listing" ]]; then
     die "pvesm status --content rootdir lieferte keine Storage-Liste. Läuft das Script auf einem Proxmox-Host?"
   fi
+  # Benötigt: Disk-Größe + 1 GiB Reserve (damit der Pool nicht vollläuft).
+  need_kib=$(( (CT_ROOTFS + 1) * 1024 * 1024 ))
 
   if [[ -n "$CT_STORAGE" ]]; then
     if ! awk 'NR>1 {print $1}' <<< "$listing" | grep -qx "$CT_STORAGE"; then
       die "Storage '${CT_STORAGE}' existiert nicht oder unterstützt kein rootdir (pvesm status --content rootdir)."
     fi
+    avail=$(awk -v s="$CT_STORAGE" 'NR>1 && $1==s {print $6; exit}' <<< "$listing" || true)
+    if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < need_kib )); then
+      warn "Storage '${CT_STORAGE}' hat nur $((avail / 1024)) MB frei (benötigt: $((need_kib / 1024)) MB inkl. 1 GB Reserve) – Installation könnte den Storage füllen!"
+    fi
     ok "Storage (explizit): ${CT_STORAGE}"
     return 0
   fi
 
-  local -a thin=() other=()
-  while read -r name type; do
+  local -a thin=() other=() skipped=()
+  while read -r name type _ _ _ avail _; do
     [[ -n "$name" ]] || continue
+    [[ "$avail" =~ ^[0-9]+$ ]] || avail=0
     case "$type" in
-      lvmthin|zfspool|btrfs) thin+=("$name") ;;
-      dir|lvm)               other+=("$name") ;;
+      lvmthin|zfspool|btrfs)
+        if (( avail >= need_kib )); then
+          thin+=("$name")
+        else
+          skipped+=("${name} (${type}, $((avail / 1024)) MB frei)")
+        fi
+        ;;
+      dir|lvm)
+        if (( avail >= need_kib )); then
+          other+=("$name")
+        else
+          skipped+=("${name} (${type}, $((avail / 1024)) MB frei)")
+        fi
+        ;;
     esac
-  done < <(awk 'NR>1 {print $1, $2}' <<< "$listing")
+  done < <(awk 'NR>1 {print $1, $2, $3, $4, $5, $6, $7}' <<< "$listing")
 
   if (( ${#thin[@]} > 0 )); then
     CT_STORAGE="${thin[0]}"
-    info "Storage automatisch gewählt: ${CT_STORAGE} (Thin-Pool)"
+    info "Storage automatisch gewählt: ${CT_STORAGE} (Thin-Pool, genug Platz für ${CT_ROOTFS} GB + 1 GB Reserve)"
   elif (( ${#other[@]} > 0 )); then
     for name in "${other[@]}"; do
       if [[ "$name" == "local-lvm" ]]; then CT_STORAGE="$name"; break; fi
     done
     if [[ -z "$CT_STORAGE" ]]; then CT_STORAGE="${other[0]}"; fi
-    warn "Kein Thin-Pool verfügbar – nutze '${CT_STORAGE}' (${other[*]}). Prüfe den freien Platz!"
+    if (( ${#skipped[@]} > 0 )); then
+      warn "Storage mit zu wenig Platz übersprungen: ${skipped[*]} – nutze stattdessen '${CT_STORAGE}'."
+    else
+      warn "Kein Thin-Pool verfügbar – nutze '${CT_STORAGE}' (${other[*]}). Prüfe den freien Platz!"
+    fi
   else
-    die "Kein Storage mit rootdir-Unterstützung gefunden (pvesm status --content rootdir)."
+    die "Kein Storage hat genug freien Platz für ${CT_ROOTFS} GB (+ 1 GB Reserve). Übersprungen: ${skipped[*]:-keine}.
+  Prüfe: pvesm status --content rootdir – oder --storage <name> explizit angeben."
   fi
 }
 
@@ -660,10 +684,10 @@ die()  { err "$1"; exit 1; }
 : "${UI_PASSWORD:=}"
 : "${ALERT_URL:=}"
 
-echo ">>> Pakete installieren (python3, venv, nodejs, npm, openssl, Build-Tools) ..."
+echo ">>> Pakete installieren (python3, venv, curl, openssl, Build-Tools – ohne Recommends) ..."
 apt-get update -qq
-apt-get install -y -qq python3 python3-venv python3-pip curl ca-certificates nodejs npm \
-  openssl build-essential libssl-dev libffi-dev libpython3-dev iproute2 >/dev/null
+apt-get install -y -qq --no-install-recommends python3 python3-venv python3-pip curl ca-certificates \
+  openssl build-essential libssl-dev libffi-dev libpython3-dev iproute2 gnupg >/dev/null
 
 echo ">>> Python-Version prüfen (>= 3.11 für Cowrie) ..."
 python3 -c 'import sys; assert sys.version_info >= (3, 11), "Python >= 3.11 nötig (Debian 12/13)"' \
@@ -678,10 +702,10 @@ node_major() {
 }
 NODE_MAJOR="$(node_major)"
 if ! [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || (( NODE_MAJOR < NODE_MIN_MAJOR )); then
-  echo ">>> Debian-Node.js zu alt (${NODE_MAJOR:-0}) – installiere Node.js 22 von NodeSource ..."
+  echo ">>> Installiere Node.js 22 von NodeSource (statt Debian-npm mit vielen Paketen) ..."
   curl -fsSL --retry 3 "https://deb.nodesource.com/setup_22.x" -o /tmp/nodesource-setup.sh
   bash /tmp/nodesource-setup.sh >/dev/null
-  apt-get install -y -qq nodejs >/dev/null
+  apt-get install -y -qq --no-install-recommends nodejs >/dev/null
   rm -f /tmp/nodesource-setup.sh
   NODE_MAJOR="$(node_major)"
   if ! [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || (( NODE_MAJOR < NODE_MIN_MAJOR )); then
@@ -964,7 +988,6 @@ ${diag}
 # ── Zusammenfassung ────────────────────────────────────────────────────────
 print_summary() {
   header "🍯 HoneyPotServer ist bereit!"
-
   local ct_ip="" storage_info="" versions="" cowrie_ver="unbekannt" oc_ver="unbekannt"
   local shown_pw="$UI_PASSWORD"
   ct_ip=$(get_ct_ip "$CT_ID")

@@ -328,8 +328,12 @@ printf 'pvesm %s\n' "$*" >> "$STATE/calls.log"
 if [[ "${1:-}" == "status" ]]; then
   echo "Name             Type     Status           Total            Used       Available        %"
   if [[ -f "$STATE/storage.txt" ]]; then
-    while read -r n t _rest; do
-      [[ -n "$n" ]] && echo "$n $t active 100 10 90 10%"
+    while read -r n t avail _rest; do
+      [[ -n "$n" ]] || continue
+      avail="${avail:-50000000}"
+      total=$((avail + 10000000))
+      used=10000000
+      echo "$n $t active $total $used $avail 25%"
     done < "$STATE/storage.txt"
   fi
 fi
@@ -543,6 +547,8 @@ assert_calls 1 "--net0 name=eth0,bridge=vmbr0,ip=dhcp"
 assert_calls 1 "pveam download local debian-12-standard_12.12-1_amd64.tar.zst"
 assert_file "$STATE/pushed/setup-inner.sh"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "python3 -m venv /opt/honeypot-server/.venv"
+assert_fcontains "$STATE/pushed/setup-inner.sh" "--no-install-recommends"
+assert_fcontains "$STATE/pushed/setup-inner.sh" "deb.nodesource.com/setup_22.x"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "pip install --quiet cowrie"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "pip install --quiet opencanary"
 assert_fcontains "$STATE/pushed/setup-inner.sh" "npm ci --no-audit --no-fund"
@@ -593,6 +599,31 @@ run --non-interactive
 assert_exit 0
 assert_calls 1 "--rootfs local-lvm:8"
 assert_no_calls "--rootfs local:8"
+
+t "storage thin pool too full falls back to dir"
+reset_state
+printf 'local dir 30000000\nlocal-lvm lvmthin 2000000\n' > "$STATE/storage.txt"
+run --non-interactive
+assert_exit 0
+assert_calls 1 "--rootfs local:8"
+assert_no_calls "--rootfs local-lvm:8"
+assert_out "zu wenig Platz übersprungen"
+assert_out "local-lvm (lvmthin,"
+
+t "storage no pool with enough space"
+reset_state
+printf 'local-lvm lvmthin 1000000\n' > "$STATE/storage.txt"
+run --non-interactive
+assert_nonzero
+assert_out "Kein Storage hat genug freien Platz"
+
+t "storage explicit warns when nearly full"
+reset_state
+printf 'local dir 1000\nlocal-lvm lvmthin 50000000\n' > "$STATE/storage.txt"
+run --non-interactive --storage local
+assert_exit 0
+assert_out "Installation könnte den Storage füllen"
+assert_calls 1 "--rootfs local:8"
 
 t "storage explicit dir"
 reset_state
