@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+import io
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -107,6 +109,8 @@ def test_health_and_auth(client):
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
     assert response.json()["service"] == "HoneyPotServer"
+    assert response.json()["http_decoy"]["enabled"] is False
+    assert "errors_total" in response.json()["http_decoy"]
 
     assert client.get("/api/stats").status_code == 401
     assert client.get("/api/events").status_code == 401
@@ -193,9 +197,27 @@ def test_stats_attackers_and_exports(client):
     body = profile.json()
     assert body["ip"] == "203.0.113.1"
     assert len(body["events"]) == 2
+    assert body["events_total"] == 2
+    assert body["events_truncated"] is False
     assert body["top_usernames"][0]["username"] == "root"
     assert {item["service"] for item in body["services"]} == {"http", "ssh"}
     assert client.get("/api/attackers/198.51.100.99", headers=headers).status_code == 404
+
+    # Profil-Paginierung: nicht still auf 100 Ereignisse kürzen
+    page1 = client.get("/api/attackers/203.0.113.1?event_limit=1&event_offset=0", headers=headers).json()
+    assert len(page1["events"]) == 1
+    assert page1["events_total"] == 2
+    assert page1["events_truncated"] is True
+    page2 = client.get("/api/attackers/203.0.113.1?event_limit=1&event_offset=1", headers=headers).json()
+    assert len(page2["events"]) == 1
+    assert page2["events_truncated"] is False
+    assert {page1["events"][0]["id"], page2["events"][0]["id"]} == {item["id"] for item in body["events"]}
+
+    # Angreiferliste ist paginiert
+    attackers_page = client.get("/api/attackers?limit=1&offset=1", headers=headers).json()
+    assert attackers_page["total"] == 3
+    assert len(attackers_page["items"]) == 1
+    assert attackers_page["offset"] == 1
 
     csv_response = client.get("/api/export/events.csv?service=redis", headers=headers)
     assert csv_response.status_code == 200
@@ -219,6 +241,7 @@ def test_settings_and_test_alert(client, monkeypatch):
     assert initial.json()["alert_enabled"] is True
     assert initial.json()["instant_severity"] == "high"
     assert "last_digest_ts" not in initial.json()
+    assert "last_digest_id" not in initial.json()
 
     assert client.put(
         "/api/settings", headers=headers, json={"instant_severity": "sehr-hoch"}
@@ -283,3 +306,62 @@ def test_static_frontend_fallback(client):
     response = client.get("/")
     assert response.status_code in (200, 404)
     assert client.get("/api/unbekannt").status_code == 404
+
+
+def test_login_unicode_password(client, monkeypatch):
+    main._login_failures.clear()
+    # Nicht-ASCII-Fehlversuch gegen ASCII-Passwort: 401 statt 500 und zählt.
+    assert client.post("/api/login", json={"password": "pässwörd"}).status_code == 401
+    failures = sum(len(v) for v in main._login_failures.values())
+    assert failures == 1
+
+    monkeypatch.setenv("HONEYPOT_UI_PASSWORD", "Pässwörd🔐123")
+    main._login_failures.clear()
+    assert client.post("/api/login", json={"password": "falsch"}).status_code == 401
+    assert client.post("/api/login", json={"password": "Pässwörd🔐123"}).status_code == 200
+
+    # Nicht-ASCII-Fehlversuche werden vom Rate-Limit gezählt.
+    main._login_failures.clear()
+    for _ in range(10):
+        assert client.post("/api/login", json={"password": "fälsch"}).status_code == 401
+    assert client.post("/api/login", json={"password": "fälsch"}).status_code == 429
+    main._login_failures.clear()
+
+
+def test_csv_export_neutralizes_formulas(client):
+    now = _iso(datetime.now(timezone.utc))
+    con = db.connect()
+    try:
+        event = {
+            "ts": now,
+            "source_ip": "198.51.100.77",
+            "source_port": 4444,
+            "dest_port": 80,
+            "service": "http",
+            "action": "login_failed",
+            "severity": "medium",
+            "username": "=1+1",
+            "password": "+cmd|'/C calc'!A0",
+            "command": "-2+3",
+            "url": "@SUM(A1:A2)",
+            "user_agent": "\t=HYPERLINK(\"http://example.invalid\")",
+            "message": "\r=1+1",
+            "raw": "{}",
+        }
+        assert db.insert_event(con, event, "formula-1", False, None) is not None
+        con.commit()
+    finally:
+        con.close()
+    headers = _headers(client)
+    response = client.get("/api/export/events.csv", headers=headers)
+    assert response.status_code == 200
+    reader = list(csv.DictReader(io.StringIO(response.text.lstrip("\ufeff"))))
+    assert len(reader) == 1
+    row = reader[0]
+    assert row["username"] == "'=1+1"
+    assert row["password"] == "'+cmd|'/C calc'!A0"
+    assert row["command"] == "'-2+3"
+    assert row["url"] == "'@SUM(A1:A2)"
+    assert row["user_agent"] == "'\t=HYPERLINK(\"http://example.invalid\")"
+    assert row["message"] == "'\r=1+1"
+    assert row["source_ip"] == "198.51.100.77"

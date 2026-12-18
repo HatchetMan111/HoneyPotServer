@@ -29,7 +29,7 @@
 set -Eeuo pipefail
 
 # ── Defaults / Metadaten ────────────────────────────────────────────────────
-INSTALLER_VERSION="1.0.5"
+INSTALLER_VERSION="1.0.6"
 APP_NAME="HoneyPotServer"
 APP_SLUG="honeypot-server"
 CT_HOSTNAME_DEFAULT="honeypot"
@@ -246,8 +246,20 @@ parse_args() {
   done
 }
 
+valid_ipv4() {
+  local ip="$1" octet
+  local -a octets
+  [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  octets=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}")
+  for octet in "${octets[@]}"; do
+    [[ "$octet" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
+    (( 10#$octet <= 255 )) || return 1
+  done
+  return 0
+}
+
 validate_args() {
-  local pair name val
+  local pair name val ip_addr="" ip_prefix=""
   if ! [[ "$APP_PORT" =~ ^[0-9]+$ ]] || (( APP_PORT < 1024 || APP_PORT > 65535 )); then
     die "Ungültiger Port: '$APP_PORT' (1024–65535 erwartet; der Dienst läuft als non-root)."
   fi
@@ -261,17 +273,22 @@ validate_args() {
   if [[ "$CT_UNPRIV" != "0" && "$CT_UNPRIV" != "1" ]]; then
     die "UNPRIV muss 0 oder 1 sein (ist: '$CT_UNPRIV')."
   fi
-  if ! [[ "$CT_HOSTNAME" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+  if ! [[ "$CT_HOSTNAME" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || (( ${#CT_HOSTNAME} > 63 )); then
     die "Ungültiger Hostname '$CT_HOSTNAME' (nur a–z, 0–9 und -; max. 63 Zeichen)."
   fi
   if ! [[ "$CT_BRIDGE" =~ ^[A-Za-z0-9._-]+$ ]]; then
     die "Ungültige Bridge '$CT_BRIDGE'."
   fi
   if [[ -n "$CT_IP" ]]; then
-    if ! [[ "$CT_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; then
+    if [[ "$CT_IP" =~ ^([^/]+)/([0-9]{1,2})$ ]]; then
+      ip_addr="${BASH_REMATCH[1]}"
+      ip_prefix="${BASH_REMATCH[2]}"
+    fi
+    if [[ -z "$ip_addr" ]] || ! valid_ipv4 "$ip_addr" \
+      || ! [[ "$ip_prefix" =~ ^(0|[1-9][0-9]?)$ ]] || (( 10#$ip_prefix > 32 )); then
       die "Ungültige statische IP '$CT_IP' (CIDR erwartet, z. B. 192.168.1.60/24)."
     fi
-    if [[ -n "$CT_GATEWAY" ]] && ! [[ "$CT_GATEWAY" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    if [[ -n "$CT_GATEWAY" ]] && ! valid_ipv4 "$CT_GATEWAY"; then
       die "Ungültiges Gateway '$CT_GATEWAY' (IPv4 erwartet)."
     fi
   elif [[ -n "$CT_GATEWAY" ]]; then

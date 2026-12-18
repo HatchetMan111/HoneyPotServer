@@ -293,6 +293,19 @@ def test_http_decoy_build_event_and_creds(tmp_env):
     assert basic_only["password"] == "pw789"
     assert basic_only["action"] == "login_failed"
 
+    partial = http_decoy.build_event(
+        client_ip="198.51.100.13",
+        client_port=40004,
+        server_port=80,
+        tls=False,
+        method="GET",
+        path="/login?user=bob",
+        headers={"Authorization": "Basic " + base64.b64encode(b"alice:secret").decode()},
+        body=b"",
+    )
+    assert partial["username"] == "bob"
+    assert partial["password"] == "secret"
+
     plain = http_decoy.build_event(
         client_ip="198.51.100.12",
         client_port=40003,
@@ -368,6 +381,59 @@ def test_http_decoy_server_logs_and_collector_parses(tmp_env, db_con):
     assert by_action["login_failed"]["service"] == "http"
 
 
+def test_http_decoy_logs_unknown_methods_and_errors(tmp_env, monkeypatch, capsys):
+    import http.client
+    import threading
+
+    import http_decoy
+
+    before = http_decoy.health_status()["errors_total"]
+    server = http_decoy.create_server("127.0.0.1", 0, tls=False)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("PROPFIND", "/dav", headers={"Host": "honeypot.local", "User-Agent": "dav-bot"})
+        response = conn.getresponse()
+        assert response.status == 405
+        response.read()
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    log_path = tmp_env["tmp"] / "http-decoy.jsonl"
+    lines = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 1
+    assert lines[0]["action"] == "http_method"
+    assert lines[0]["url"] == "/dav"
+    assert lines[0]["user_agent"] == "dav-bot"
+    assert "PROPFIND" in lines[0]["message"]
+
+    # Fehler beim Schreiben werden geloggt und im Health-Status hochgezählt.
+    monkeypatch.setattr(http_decoy, "append_event", lambda event: (_ for _ in ()).throw(OSError("disk full")))
+    server = http_decoy.create_server("127.0.0.1", 0, tls=False)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/.env")
+        response = conn.getresponse()
+        assert response.status == 200
+        response.read()
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+    status = http_decoy.health_status()
+    assert status["errors_total"] > before
+    assert "disk full" in (status["last_error"] or "")
+    assert status["last_error_at"]
+    assert "http-decoy:" in capsys.readouterr().out
+
+
 # ── Alerts ──────────────────────────────────────────────────────────────────
 def test_format_event_alert_contains_who_and_what():
     event = _event(
@@ -407,7 +473,19 @@ def test_mask_url_and_validate():
     masked = alerts.mask_url("ntfy://user:secret@ntfy.example:8080/geheim-topic")
     assert "geheim" not in masked
     assert "secret" not in masked
-    assert masked == "ntfy://ntfy.example:8080/…"
+    assert "ntfy.example" not in masked
+    assert masked.startswith("ntfy://…#")
+    assert masked == alerts.mask_url("ntfy://user:secret@ntfy.example:8080/geheim-topic")
+    assert masked != alerts.mask_url("ntfy://user:other@ntfy.example:8080/geheim-topic")
+    # Secrets im Hostnamen (Join, IFTTT, CallMeBot) dürfen nicht auftauchen.
+    for url, secret in (
+        ("join://join-api-key-123/device", "join-api-key-123"),
+        ("ifttt://ifttt-webhook-key-456/event", "ifttt-webhook-key-456"),
+        ("callmebot://callmebot-key-789", "callmebot-key-789"),
+    ):
+        masked = alerts.mask_url(url)
+        assert secret not in masked
+        assert masked.startswith(url.split("://", 1)[0] + "://…#")
     assert alerts.mask_url("kein-url") == "…"
     assert alerts.validate_alert_url("ntfy://127.0.0.1/mytest") is True
     assert alerts.validate_alert_url("kein-url") is False
@@ -505,3 +583,75 @@ def test_alert_manager_test_alert_no_urls(db_con, monkeypatch):
     result = manager.test_alert(con, urls=["ntfy://127.0.0.1/test"])
     assert result["ok"] is True
     assert result["message"] == ""
+
+
+def test_digest_failure_retries_and_advances_only_on_success(tmp_env, db_con, monkeypatch):
+    con = db_con
+    calls = []
+
+    def fake_send(urls, title, body):
+        calls.append(title)
+        if len(calls) == 1:
+            return [{"target": alerts.mask_url(u), "ok": False, "error": "down"} for u in urls]
+        return [{"target": alerts.mask_url(u), "ok": True, "error": None} for u in urls]
+
+    monkeypatch.setattr(alerts, "send_via_apprise", fake_send)
+    db.set_setting(con, "alert_urls", ["ntfy://127.0.0.1/topic"])
+    db.set_setting(con, "last_digest_ts", "2026-12-17T15:00:00Z")
+    db.set_setting(con, "last_digest_id", 0)
+    con.commit()
+    event_id = _insert(con, _event(ts="2026-12-17T15:55:00Z", severity="medium"), "fail-1")
+
+    manager = alerts.AlertManager()
+    now = datetime(2026, 12, 17, 16, 10, tzinfo=timezone.utc)
+    assert manager.process_digest(con, now=now) is False
+    # Fehlgeschlagener Versand: Cursor und Zeit bleiben stehen.
+    assert db.get_setting(con, "last_digest_id") == 0
+    assert db.get_setting(con, "last_digest_ts") == "2026-12-17T15:00:00Z"
+
+    assert manager.process_digest(con, now=now) is True
+    assert len(calls) == 2
+    assert db.get_setting(con, "last_digest_id") == event_id
+    assert db.get_setting(con, "last_digest_ts") == "2026-12-17T16:10:00Z"
+
+
+def test_digest_id_cursor_same_timestamp_and_late_events(tmp_env, db_con, monkeypatch):
+    con = db_con
+    calls = []
+
+    def fake_send(urls, title, body):
+        calls.append(body)
+        return [{"target": alerts.mask_url(u), "ok": True, "error": None} for u in urls]
+
+    monkeypatch.setattr(alerts, "send_via_apprise", fake_send)
+    monkeypatch.setattr(alerts, "DIGEST_LIMIT", 2)
+    db.set_setting(con, "alert_urls", ["ntfy://127.0.0.1/topic"])
+    db.set_setting(con, "last_digest_ts", "2026-12-17T15:00:00Z")
+    db.set_setting(con, "last_digest_id", 0)
+    con.commit()
+
+    same_ts = "2026-12-17T15:55:00Z"
+    for i in range(3):
+        _insert(con, _event(ts=same_ts, severity="medium", source_ip=f"203.0.113.{10 + i}"), f"same-{i}")
+
+    manager = alerts.AlertManager()
+    now = datetime(2026, 12, 17, 16, 10, tzinfo=timezone.utc)
+    assert manager.process_digest(con, now=now) is True
+    assert "203.0.113.10" in calls[0] and "203.0.113.11" in calls[0]
+    assert "3 Ereignisse" not in calls[0]
+    assert db.get_setting(con, "last_digest_ts") == "2026-12-17T15:00:00Z"
+
+    # Zweiter Lauf (gleiche now) liefert das dritte Ereignis gleicher Sekunde.
+    assert manager.process_digest(con, now=now) is True
+    assert "203.0.113.12" in calls[1]
+    assert db.get_setting(con, "last_digest_ts") == "2026-12-17T16:10:00Z"
+
+    # Verspätet eintreffendes Ereignis mit älterem Zeitstempel, aber neuer ID.
+    _insert(
+        con,
+        _event(ts="2026-12-17T15:40:00Z", severity="medium", source_ip="203.0.113.99"),
+        "late-1",
+    )
+    later = datetime(2026, 12, 17, 16, 30, tzinfo=timezone.utc)
+    assert manager.process_digest(con, now=later) is True
+    assert "203.0.113.99" in calls[2]

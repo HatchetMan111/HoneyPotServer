@@ -4,18 +4,23 @@ import { actionLabel, detailText, fmtDateTime, fmtTime, severityLabel } from "..
 import EventDetail from "./EventDetail.jsx";
 import { ArtexBadge, Empty, ErrorBanner, Panel, SeverityBadge } from "./ui.jsx";
 
+const LIMIT = 50;
+const PROFILE_EVENT_LIMIT = 100;
+
 export default function Attackers() {
   const [data, setData] = useState({ items: [], total: 0 });
+  const [offset, setOffset] = useState(0);
   const [error, setError] = useState("");
   const [profile, setProfile] = useState(null);
   const [profileError, setProfileError] = useState("");
+  const [profileLoadingMore, setProfileLoadingMore] = useState(false);
   const [selectedEvent, setSelectedEvent] = useState(null);
   const [minEvents, setMinEvents] = useState(1);
 
   useEffect(() => {
     let alive = true;
     const load = () => {
-      api("/api/attackers?limit=100")
+      api(`/api/attackers?limit=${LIMIT}&offset=${offset}`)
         .then((result) => {
           if (!alive) return;
           setData(result);
@@ -31,15 +36,36 @@ export default function Attackers() {
       alive = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [offset]);
 
   async function openProfile(ip) {
     setProfileError("");
+    setProfileLoadingMore(false);
     try {
-      const result = await api(`/api/attackers/${encodeURIComponent(ip)}`);
+      const result = await api(
+        `/api/attackers/${encodeURIComponent(ip)}?event_limit=${PROFILE_EVENT_LIMIT}&event_offset=0`
+      );
       setProfile(result);
     } catch (err) {
       setProfileError(err.message || "Profil konnte nicht geladen werden.");
+    }
+  }
+
+  async function loadMoreProfileEvents() {
+    if (!profile || profileLoadingMore) return;
+    setProfileError("");
+    setProfileLoadingMore(true);
+    try {
+      const result = await api(
+        `/api/attackers/${encodeURIComponent(profile.ip)}?event_limit=${PROFILE_EVENT_LIMIT}&event_offset=${profile.events.length}`
+      );
+      setProfile((prev) =>
+        prev ? { ...result, events: [...prev.events, ...result.events] } : result
+      );
+    } catch (err) {
+      setProfileError(err.message || "Weitere Ereignisse konnten nicht geladen werden.");
+    } finally {
+      setProfileLoadingMore(false);
     }
   }
 
@@ -126,6 +152,28 @@ export default function Attackers() {
             </table>
           </div>
         )}
+        {data.total > 0 && (
+          <div className="pager">
+            <button
+              className="btn ghost small"
+              disabled={offset === 0}
+              onClick={() => setOffset(Math.max(0, offset - LIMIT))}
+            >
+              ← Zurück
+            </button>
+            <span className="muted small">
+              Seite {Math.floor(offset / LIMIT) + 1} von{" "}
+              {Math.max(1, Math.ceil(data.total / LIMIT))} · {data.total} IPs
+            </span>
+            <button
+              className="btn ghost small"
+              disabled={offset + LIMIT >= data.total}
+              onClick={() => setOffset(offset + LIMIT)}
+            >
+              Weiter →
+            </button>
+          </div>
+        )}
       </Panel>
 
       {profile && (
@@ -201,7 +249,7 @@ export default function Attackers() {
                 </div>
               </div>
 
-              <h3>Ereignisse dieses Angreifers</h3>
+              <h3>Ereignisse dieses Angreifers ({profile.events_total})</h3>
               <div className="table-wrap">
                 <table className="clickable">
                   <thead>
@@ -234,6 +282,20 @@ export default function Attackers() {
                   </tbody>
                 </table>
               </div>
+              {profile.events_truncated && (
+                <div className="pager">
+                  <span className="muted small">
+                    {profile.events.length} von {profile.events_total} Ereignissen geladen
+                  </span>
+                  <button
+                    className="btn ghost small"
+                    disabled={profileLoadingMore}
+                    onClick={loadMoreProfileEvents}
+                  >
+                    {profileLoadingMore ? "Lade …" : "Weitere laden"}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>

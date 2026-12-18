@@ -381,6 +381,10 @@ if [[ "$(id -u)" -ne 0 ]] && command -v unshare >/dev/null 2>&1 && unshare -rm t
 else
   RUN_PREFIX=(bash "$INSTALLER")
 fi
+# Saubere Umgebung: Installer-Env (PORT, STORAGE, UI_PASSWORD, …) aus der
+# Aufrufer-Umgebung darf die Testfälle nicht beeinflussen.
+CLEAN_ENV=(env -i "PATH=$PATH" "HOME=${HOME:-/root}" "TMPDIR=${TMPDIR:-/tmp}" "LANG=C" "LC_ALL=C" \
+  "MOCK_STATE_DIR=$STATE" "REPO_ROOT=$REPO_ROOT")
 
 # ── Zustand & Assertions ────────────────────────────────────────────────────
 reset_state() {
@@ -424,7 +428,7 @@ seed_installed() { # <id> [port] [password]
 run() {
   OUT="$CASE_DIR/out-$RANDOM.log"
   set +e
-  "${RUN_PREFIX[@]}" "$@" >"$OUT" 2>&1 </dev/null
+  "${CLEAN_ENV[@]}" "${RUN_PREFIX[@]}" "$@" >"$OUT" 2>&1 </dev/null
   RC=$?
   set -e
 }
@@ -487,6 +491,22 @@ run --non-interactive --ip 10.0.0.50
 assert_nonzero
 assert_out "Ungültige statische IP"
 
+t "invalid static ip octets/cidr"
+run --non-interactive --ip 999.999.999.999/99
+assert_nonzero
+assert_out "Ungültige statische IP"
+run --non-interactive --ip 10.0.0.50/33
+assert_nonzero
+assert_out "Ungültige statische IP"
+run --non-interactive --ip 10.0.0.256/24
+assert_nonzero
+assert_out "Ungültige statische IP"
+
+t "invalid gateway octets"
+run --non-interactive --ip 10.0.0.50/24 --gateway 999.999.999.999
+assert_nonzero
+assert_out "Ungültiges Gateway"
+
 t "gateway without ip"
 run --non-interactive --gateway 10.0.0.1
 assert_nonzero
@@ -504,6 +524,9 @@ assert_out "Ungültiges UI-Passwort"
 
 t "invalid hostname"
 run --non-interactive --hostname "Bad Name"
+assert_nonzero
+assert_out "Ungültiger Hostname"
+run --non-interactive --hostname "$(printf 'a%.0s' {1..64})"
 assert_nonzero
 assert_out "Ungültiger Hostname"
 
@@ -675,7 +698,7 @@ t "env overrides (CTID, CPU, RAM, DISK, PORT)"
 reset_state
 OUT="$CASE_DIR/out-$RANDOM.log"
 set +e
-CTID=221 CPU=1 RAM=1024 DISK=6 PORT=8899 ALERT_URL=ntfy://ntfy.sh/env CT_HOSTNAME=hp-env \
+"${CLEAN_ENV[@]}" CTID=221 CPU=1 RAM=1024 DISK=6 PORT=8899 ALERT_URL=ntfy://ntfy.sh/env CT_HOSTNAME=hp-env \
   "${RUN_PREFIX[@]}" --non-interactive >"$OUT" 2>&1 </dev/null
 RC=$?
 set -e
@@ -686,6 +709,14 @@ assert_calls 1 "--memory 1024"
 assert_calls 1 "--rootfs local-lvm:6"
 assert_calls 1 "pct exec 221 -- env PORT=8899"
 assert_fcontains "$STATE/221.env" "HONEYPOT_ALERT_URLS=ntfy://ntfy.sh/env"
+
+t "ambient installer env does not leak"
+reset_state
+PORT=3030 STORAGE=local UI_PASSWORD=LeakPass123 run --non-interactive
+assert_exit 0
+assert_calls 1 "pct exec 200 -- env PORT=8785"
+assert_fcontains "$STATE/200.env" "HONEYPOT_PORT=8785"
+assert_fnotcontains "$STATE/200.env" "LeakPass123"
 
 t "update existing installation keeps port + password"
 reset_state

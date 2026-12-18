@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 import alerts
@@ -112,7 +112,12 @@ def _client_ip(request: Request) -> str:
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    return {"status": "ok", "service": config.APP_NAME, "version": config.APP_VERSION}
+    return {
+        "status": "ok",
+        "service": config.APP_NAME,
+        "version": config.APP_VERSION,
+        "http_decoy": http_decoy.health_status(),
+    }
 
 
 @app.post("/api/login")
@@ -133,7 +138,10 @@ def login(payload: LoginIn, request: Request) -> dict[str, str]:
                 status_code=429,
                 detail="Zu viele Fehlversuche – bitte später erneut versuchen.",
             )
-    if not secrets.compare_digest(payload.password or "", password):
+    if not secrets.compare_digest(
+        (payload.password or "").encode("utf-8", "surrogatepass"),
+        password.encode("utf-8", "surrogatepass"),
+    ):
         with _login_lock:
             _login_failures.setdefault(client, []).append(now)
         raise HTTPException(status_code=401, detail="Falsches Passwort.")
@@ -370,7 +378,12 @@ def list_attackers(
 
 
 @app.get("/api/attackers/{ip}")
-def get_attacker(ip: str, _token: str = Depends(require_auth)) -> dict[str, Any]:
+def get_attacker(
+    ip: str,
+    event_limit: int = Query(100, ge=1, le=1000),
+    event_offset: int = Query(0, ge=0),
+    _token: str = Depends(require_auth),
+) -> dict[str, Any]:
     con = db.connect()
     try:
         summary = con.execute(
@@ -402,18 +415,23 @@ def get_attacker(ip: str, _token: str = Depends(require_auth)) -> dict[str, Any]
         events = [
             _event_dict(row)
             for row in con.execute(
-                "SELECT * FROM events WHERE source_ip = ? ORDER BY ts DESC, id DESC LIMIT 100",
-                (ip,),
+                "SELECT * FROM events WHERE source_ip = ? ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+                (ip, event_limit, event_offset),
             )
         ]
         summary_dict = dict(summary)
         summary_dict["artex_leads"] = int(summary_dict.get("artex_leads") or 0)
+        events_total = int(summary_dict.get("events") or 0)
         return {
             "ip": ip,
             "summary": summary_dict,
             "services": service_counts,
             "top_usernames": top_usernames,
             "events": events,
+            "events_total": events_total,
+            "events_limit": event_limit,
+            "events_offset": event_offset,
+            "events_truncated": event_offset + len(events) < events_total,
         }
     finally:
         con.close()
@@ -426,6 +444,7 @@ def get_settings(_token: str = Depends(require_auth)) -> dict[str, Any]:
     try:
         settings = db.get_settings(con)
         settings.pop("last_digest_ts", None)
+        settings.pop("last_digest_id", None)
         return settings
     finally:
         con.close()
@@ -484,11 +503,14 @@ def update_settings(payload: SettingsIn, _token: str = Depends(require_auth)) ->
             updates["payload_retention_days"] = payload.payload_retention_days
         if "alert_urls" in updates and not old.get("alert_urls") and updates["alert_urls"]:
             updates["last_digest_ts"] = db.now_iso()
+            row = con.execute("SELECT COALESCE(MAX(id), 0) AS m FROM events").fetchone()
+            updates["last_digest_id"] = int(row["m"] or 0)
         for key, value in updates.items():
             db.set_setting(con, key, value)
         con.commit()
         result = db.get_settings(con)
         result.pop("last_digest_ts", None)
+        result.pop("last_digest_id", None)
         return result
     finally:
         con.close()
@@ -541,6 +563,38 @@ def alert_log(
 
 
 # ── Export ──────────────────────────────────────────────────────────────────
+CSV_COLUMNS = [
+    "id",
+    "ts",
+    "source_ip",
+    "source_port",
+    "dest_port",
+    "service",
+    "action",
+    "severity",
+    "username",
+    "password",
+    "command",
+    "url",
+    "user_agent",
+    "session_id",
+    "client",
+    "message",
+    "payload_hash",
+    "artex_lead",
+    "artex_reason",
+]
+
+
+def _csv_safe(value: Any) -> Any:
+    """Neutralisiert CSV-Formel-Injection (Excel/LibreOffice) in Zellwerten."""
+    if not isinstance(value, str):
+        return value
+    if value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
 @app.get("/api/export/events.csv")
 def export_events_csv(
     service: str | None = None,
@@ -552,46 +606,35 @@ def export_events_csv(
     _token: str = Depends(require_auth),
 ) -> Response:
     where, params = _event_filters(service, severity, ip, artex, q, hours)
-    con = db.connect()
-    try:
-        rows = con.execute(
-            f"SELECT * FROM events{where} ORDER BY ts DESC, id DESC LIMIT 10000", params
-        ).fetchall()
-        buffer = io.StringIO()
-        writer = csv.writer(buffer)
-        columns = [
-            "id",
-            "ts",
-            "source_ip",
-            "source_port",
-            "dest_port",
-            "service",
-            "action",
-            "severity",
-            "username",
-            "password",
-            "command",
-            "url",
-            "user_agent",
-            "session_id",
-            "client",
-            "message",
-            "payload_hash",
-            "artex_lead",
-            "artex_reason",
-        ]
-        writer.writerow(columns)
-        for row in rows:
-            item = _event_dict(row)
-            writer.writerow([item.get(col, "") if item.get(col) is not None else "" for col in columns])
-        content = "\ufeff" + buffer.getvalue()
-        return Response(
-            content=content,
-            media_type="text/csv; charset=utf-8",
-            headers={"Content-Disposition": 'attachment; filename="honeypot-events.csv"'},
-        )
-    finally:
-        con.close()
+
+    def rows():
+        con = db.connect()
+        try:
+            buffer = io.StringIO()
+            writer = csv.writer(buffer)
+            writer.writerow(CSV_COLUMNS)
+            yield "\ufeff" + buffer.getvalue()
+            for row in con.execute(
+                f"SELECT * FROM events{where} ORDER BY ts DESC, id DESC", params
+            ):
+                buffer.seek(0)
+                buffer.truncate(0)
+                item = _event_dict(row)
+                writer.writerow(
+                    [
+                        _csv_safe(item.get(col, "")) if item.get(col) is not None else ""
+                        for col in CSV_COLUMNS
+                    ]
+                )
+                yield buffer.getvalue()
+        finally:
+            con.close()
+
+    return StreamingResponse(
+        rows(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="honeypot-events.csv"'},
+    )
 
 
 @app.get("/api/export/ips.txt")

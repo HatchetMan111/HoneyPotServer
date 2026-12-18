@@ -1,0 +1,6 @@
+# Entwicklungs- und Test-Abhängigkeiten (Installation aus dem Repo-Root):
+#   python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+-r app/requirements.txt
+pytest>=7
+httpx2>=2
+httpx>=0.27

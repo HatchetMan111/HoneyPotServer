@@ -89,7 +89,7 @@ Am Ende steht z. B. (das **UI-Passwort wird immer angezeigt** und zusätzlich in
     📊 Ressourcen:    2 vCPU, 2048 MB RAM, 8 GB Disk (local)
     📁 App:           /opt/honeypot-server
     💾 Daten:         /var/lib/honeypot-server (im CT, bleibt bei --update)
-    🔧 Installer:     v1.0.5
+    🔧 Installer:     v1.0.6
   ════════════════════════════════════════════════════════════
 ```
 
@@ -652,23 +652,38 @@ Service); Downloads liegen unter
 
 **Automatisiert:**
 
-- **Backend/Python:** `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q tests`
-  → **29/29 grün** (Parser Cowrie/OpenCanary/HTTP-Köder, ARTEX-Heuristik,
-  Collector-Offsets/Dedupe/Retention, Alert-Digest/Sofortalarm, komplette
-  REST-API inkl. Auth, Filter, Exporte, Einstellungen, HTTP-Köder-Server inkl.
-  Credentials/Basic-Auth).
-- **Installer:** `bash harness/run.sh` → **178/178 Checks grün** (Mock-pct/
-  pveam/pvesm/pvesh/qm/curl: Help, Validierung, Happy Path, Storage-/Template-
-  Wahl inkl. Voll-Fallback, Idempotenz, `--force`, Update mit Port-/Passwort-
-  Erhalt, Status, Uninstall, DNS-Fallback, Fehlerkette, Health-/Service-Fehler).
-- **UI:** Playwright-Smoke-Test gegen lokalen uvicorn (Login, Übersicht,
+- **Backend/Python:** `pip install -r requirements-dev.txt` (enthält neben
+  `app/requirements.txt` auch `pytest`, `httpx2` und `httpx`), dann
+  `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q tests`
+  → **34/34 grün** (Parser Cowrie/OpenCanary/HTTP-Köder, ARTEX-Heuristik,
+  Collector-Offsets/Dedupe/Retention, Alert-Digest/Sofortalarm inkl.
+  ID-Cursor/Retry, komplette REST-API inkl. Auth, Filter, Exporte inkl.
+  CSV-Formel-Neutralisierung, Einstellungen, HTTP-Köder-Server inkl.
+  Credentials/Basic-Auth, unbekannte Methoden und Fehler-Health).
+- **Installer:** `bash harness/run.sh` → **192/192 Checks grün** (Mock-pct/
+  pveam/pvesm/pvesh/qm/curl: Help, Validierung inkl. IPv4-Oktette/CIDR/
+  Hostname-Länge, Happy Path, Storage-/Template-Wahl inkl. Voll-Fallback,
+  Idempotenz, `--force`, Update mit Port-/Passwort-Erhalt, Status, Uninstall,
+  DNS-Fallback, Fehlerkette, Health-/Service-Fehler; läuft mit sauberer
+  Umgebung unabhängig von `PORT`/`STORAGE`/`UI_PASSWORD` des Aufrufers).
+- **Frontend:** Vite **6.4.6** (`npm audit`: 0 Schwachstellen), Build
+  erfolgreich; Playwright-Smoke-Test gegen lokalen uvicorn (Login, Übersicht,
   Ereignisse inkl. Detail-Modal, Angreiferprofil, Einstellungen, Mobile-
   390-px-Overflow = 0) – bestanden.
+- **Bugfix-Runde 18.12.2026:** Digest-Cursor verliert keine Ereignisse mehr
+  (ID-Cursor, Retry nach Fehlschlag, gleiche Sekunde, verspätete Events);
+  CSV-Formel-Injection neutralisiert; Unicode-Passwörter liefern 401 statt
+  500 und zählen ins Rate-Limit; HTTP-Köder loggt alle Methoden (PROPFIND,
+  CONNECT, …) und meldet Schreibfehler (Journal + `/health`); Basic-Auth wird
+  mit Teil-Credentials zusammengeführt; Alert-URLs vollständig maskiert
+  (keine Keys im Hostnamen); CSV-Export ohne 10k-Limit; Angreiferliste und
+  -profil mit Paginierung statt stiller Kürzung; Installer validiert
+  IPv4-Oktette, CIDR 0–32, Gateway und Hostname ≤ 63 Zeichen.
 
 **Echter Lauf auf ProxSmartHome (17.12.2026):**
 
 - Host: **Proxmox VE 9.1.1** (Kernel 6.17.2), Installer per GitHub-One-Liner
-  (v1.0.5). CT **210 (`honeypot`)**, 2 vCPU / 2048 MB / 8 GB auf `local`
+  (v1.0.6). CT **210 (`honeypot`)**, 2 vCPU / 2048 MB / 8 GB auf `local`
   (Auto-Fallback, weil `local-lvm` nur ~4 GB frei hatte), Debian 12,
   IP `10.120.1.93`, UI-Port 8785.
 - **Installation** nach den unten dokumentierten Fixes erfolgreich; **`--update`**
@@ -685,9 +700,10 @@ Service); Downloads liegen unter
     (medium); `PUT /api-test` → `http_method` (405)
 - UI-Smoke-Test (Playwright) gegen die echte Instanz (`http://10.120.1.93:8785`)
   bestanden (Login, Übersicht, Ereignisse, Angreifer, Einstellungen, 0 Fehler).
-- Installer **v1.0.5**: UI-Passwort wird am Ende der Installation/Updates
+- Installer **v1.0.6**: UI-Passwort wird am Ende der Installation/Updates
   sichtbar in der Zusammenfassung ausgegeben und zusätzlich als
-  `/root/honeypot-server-login.txt` (chmod 600, nur im CT) hinterlegt.
+  `/root/honeypot-server-login.txt` (chmod 600, nur im CT) hinterlegt; die
+  Bugfix-Runde vom 18.12.2026 ist auf CT 210 per `--update` eingespielt.
 - Testdaten/-logs wurden danach geleert; die Instanz läuft sauber weiter.
 - **Nicht real getestet:** `--uninstall` (nur Mock-Harness), Zustellung an einen
   echten ntfy-/Home-Assistant-Kanal (Endpoint/Testlogik getestet), Router-

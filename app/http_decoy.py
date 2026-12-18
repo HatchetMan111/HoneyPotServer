@@ -33,12 +33,42 @@ LOGIN_HTML = """<!doctype html>
 """.encode("utf-8")
 
 _LOG_LOCK = threading.Lock()
+_ERROR_LOCK = threading.Lock()
+_ERROR_COUNT = 0
+_LAST_ERROR: str | None = None
+_LAST_ERROR_AT: str | None = None
 _USER_KEYS = {"username", "user", "userid", "login", "email", "account", "name"}
 _PASS_KEYS = {"password", "pass", "passwd", "passwort", "pwd"}
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _record_error(stage: str, exc: BaseException) -> None:
+    """Macht Fehler beim Loggen sichtbar (Journal + Health-Status)."""
+    global _ERROR_COUNT, _LAST_ERROR, _LAST_ERROR_AT
+    message = f"{stage}: {type(exc).__name__}: {exc}"[:500]
+    with _ERROR_LOCK:
+        _ERROR_COUNT += 1
+        _LAST_ERROR = message
+        _LAST_ERROR_AT = _now_iso()
+    print(f"http-decoy: {message}", flush=True)
+
+
+def health_status() -> dict[str, Any]:
+    enabled = config.http_decoy_enabled()
+    with _ERROR_LOCK:
+        errors_total = _ERROR_COUNT
+        last_error = _LAST_ERROR
+        last_error_at = _LAST_ERROR_AT
+    return {
+        "enabled": enabled,
+        "ports": config.http_decoy_ports() if enabled else [],
+        "errors_total": errors_total,
+        "last_error": last_error,
+        "last_error_at": last_error_at,
+    }
 
 
 def _norm_key(key: Any) -> str:
@@ -82,17 +112,18 @@ def extract_credentials(
         except (ValueError, TypeError):
             pass
 
-    if username is None and password is None:
-        auth = headers.get("Authorization") or ""
-        if auth.lower().startswith("basic "):
-            try:
-                raw = base64.b64decode(auth[6:].strip()).decode("utf-8", errors="replace")
-                if ":" in raw:
-                    username, password = raw.split(":", 1)
-                    username = username[:500] or None
-                    password = password[:500] or None
-            except Exception:
-                pass
+    auth = headers.get("Authorization") or ""
+    if auth.lower().startswith("basic "):
+        try:
+            raw = base64.b64decode(auth[6:].strip()).decode("utf-8", errors="replace")
+            if ":" in raw:
+                basic_user, basic_pass = raw.split(":", 1)
+                if username is None:
+                    username = basic_user[:500] or None
+                if password is None:
+                    password = basic_pass[:500] or None
+        except Exception:
+            pass
     return username, password
 
 
@@ -185,8 +216,8 @@ class DecoyHandler(BaseHTTPRequestHandler):
                 body=body,
             )
             append_event(event)
-        except Exception:
-            pass
+        except Exception as exc:
+            _record_error("request", exc)
 
         status = 200 if method in ("GET", "HEAD") else 401
         if method not in ("GET", "HEAD", "POST"):
@@ -226,6 +257,18 @@ class DecoyHandler(BaseHTTPRequestHandler):
 
     def do_TRACE(self) -> None:  # noqa: N802
         self._handle("TRACE")
+
+    def __getattr__(self, name: str):
+        # BaseHTTPRequestHandler sucht do_<METHOD>; ohne diesen Fallback landen
+        # unbekannte Methoden (PROPFIND, CONNECT, …) als 501 ohne Logeintrag.
+        if name.startswith("do_") and len(name) > 3:
+            method = name[3:]
+
+            def handler() -> None:
+                self._handle(method)
+
+            return handler
+        raise AttributeError(name)
 
 
 class DecoyServer(ThreadingHTTPServer):
@@ -270,7 +313,7 @@ def start_decoy_servers() -> list[DecoyServer]:
         try:
             server = create_server("0.0.0.0", port, tls=(port == 443))
         except Exception as exc:
-            print(f"http-decoy: Port {port} nicht verfügbar: {exc}", flush=True)
+            _record_error(f"bind {port}", exc)
             continue
         thread = threading.Thread(
             target=server.serve_forever,

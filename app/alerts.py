@@ -6,6 +6,7 @@ Versand über Apprise (ntfy, Telegram, E-Mail, Home-Assistant-Webhook, …).
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from collections import Counter
 from datetime import datetime, timezone
@@ -45,17 +46,20 @@ def severity_rank(value: str | None) -> int:
 
 
 def mask_url(url: str) -> str:
-    """Kürzt eine Apprise-URL für Logs/UI (Token/Pfad werden versteckt)."""
+    """Maskiert eine Apprise-URL vollständig für Logs/UI.
+
+    Bei vielen Apprise-Schemata (Join, IFTTT, CallMeBot, …) steckt das Secret
+    direkt im Hostnamen – deshalb wird nur das Schema plus ein kurzer,
+    nicht umkehrbarer Fingerprint zur Unterscheidung angezeigt.
+    """
     try:
-        parts = urlsplit(url)
-        host = parts.hostname or ""
-        if parts.port:
-            host = f"{host}:{parts.port}"
-        if parts.scheme and host:
-            return f"{parts.scheme}://{host}/…"
+        scheme = urlsplit(url).scheme.lower()
     except ValueError:
-        pass
-    return "…"
+        scheme = ""
+    if not scheme:
+        return "…"
+    digest = hashlib.sha256(url.encode("utf-8", errors="replace")).hexdigest()[:8]
+    return f"{scheme}://…#{digest}"
 
 
 def validate_alert_url(url: str) -> bool:
@@ -201,17 +205,23 @@ class AlertManager:
         return ok
 
     def process_digest(self, con: sqlite3.Connection, now: datetime | None = None) -> bool:
+        def max_event_id() -> int:
+            row = con.execute("SELECT COALESCE(MAX(id), 0) AS m FROM events").fetchone()
+            return int(row["m"] or 0)
+
         now = now or datetime.now(timezone.utc)
         now_s = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         settings = db.get_settings(con)
         last = str(settings.get("last_digest_ts") or "")
         if not last:
             db.set_setting(con, "last_digest_ts", now_s)
+            db.set_setting(con, "last_digest_id", max_event_id())
             con.commit()
             return False
         last_dt = _parse_ts(last)
         if last_dt is None:
             db.set_setting(con, "last_digest_ts", now_s)
+            db.set_setting(con, "last_digest_id", max_event_id())
             con.commit()
             return False
         try:
@@ -221,6 +231,10 @@ class AlertManager:
         if (now - last_dt).total_seconds() < interval * 60:
             return False
 
+        try:
+            cursor = int(settings.get("last_digest_id") or 0)
+        except (TypeError, ValueError):
+            cursor = 0
         urls = [u for u in (settings.get("alert_urls") or []) if str(u).strip()]
         threshold = severity_rank(settings.get("instant_severity"))
         digest_sevs = [s for s in ("low", "medium", "high") if severity_rank(s) < threshold]
@@ -231,6 +245,7 @@ class AlertManager:
             or not digest_sevs
         ):
             db.set_setting(con, "last_digest_ts", now_s)
+            db.set_setting(con, "last_digest_id", max_event_id())
             con.commit()
             return False
 
@@ -238,9 +253,9 @@ class AlertManager:
         rows = con.execute(
             "SELECT id, ts, source_ip, service, action, severity, username, password, "
             "command, url, user_agent, message, artex_lead, artex_reason FROM events "
-            f"WHERE ts > ? AND ts <= ? AND severity IN ({placeholders}) "
-            "ORDER BY ts ASC, id ASC LIMIT ?",
-            (last, now_s, *digest_sevs, DIGEST_LIMIT),
+            f"WHERE id > ? AND severity IN ({placeholders}) "
+            "ORDER BY id ASC LIMIT ?",
+            (cursor, *digest_sevs, DIGEST_LIMIT),
         ).fetchall()
         events = []
         for row in rows:
@@ -249,6 +264,7 @@ class AlertManager:
             events.append(item)
         if not events:
             db.set_setting(con, "last_digest_ts", now_s)
+            db.set_setting(con, "last_digest_id", max_event_id())
             con.commit()
             return False
 
@@ -256,8 +272,13 @@ class AlertManager:
         results = send_via_apprise(urls, title, body)
         ok = any(r["ok"] for r in results)
         db.log_alert(con, "digest", title, body, [mask_url(u) for u in urls], ok, results)
-        next_last = events[-1]["ts"] if len(events) >= DIGEST_LIMIT else now_s
-        db.set_setting(con, "last_digest_ts", next_last)
+        if ok:
+            # Cursor erst nach erfolgreicher Zustellung weiterziehen. Bei
+            # Teilbatches (Limit erreicht) bleibt der Zeit-Cursor stehen, damit
+            # der nächste Lauf die restlichen Ereignisse sofort versendet.
+            db.set_setting(con, "last_digest_id", int(events[-1]["id"]))
+            if len(events) < DIGEST_LIMIT:
+                db.set_setting(con, "last_digest_ts", now_s)
         con.commit()
         return ok
 

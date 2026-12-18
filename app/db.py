@@ -99,6 +99,7 @@ def default_settings() -> dict[str, Any]:
         "retention_days": config.retention_days(),
         "payload_retention_days": config.payload_retention_days(),
         "last_digest_ts": "",
+        "last_digest_id": 0,
     }
 
 
@@ -114,6 +115,9 @@ def init_db(con: sqlite3.Connection | None = None) -> None:
             if key not in existing:
                 if key == "last_digest_ts":
                     value = now_iso()
+                elif key == "last_digest_id":
+                    row = con.execute("SELECT COALESCE(MAX(id), 0) AS m FROM events").fetchone()
+                    value = int(row["m"] or 0)
                 set_setting(con, key, value)
         con.commit()
     finally:
