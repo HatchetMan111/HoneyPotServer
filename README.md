@@ -16,6 +16,12 @@ LLM-Angreifer. Konzept und Bewertung: [`docs/KONZEPT.md`](docs/KONZEPT.md).
 > Einbrüche in eigene Dienste erkennen will, braucht zusätzlich Logs/IDS
 > (CrowdSec, Fail2ban, Suricata, Wazuh …).
 
+**Schnellzugriff:** [Schnellstart](#schnellstart-auf-dem-proxmox-host-als-root) ·
+[**Produktiv einrichten (Schritt für Schritt)**](#produktiv-einrichten-schritt-für-schritt) ·
+[Sicherheit & Isolation](#sicherheit--isolation-wichtig) ·
+[Chancen & Grenzen](#chancen--grenzen) · [Betrieb](#betrieb) ·
+[Tests](#tests--entwicklungsstand)
+
 ## Community-Scripts-Check
 
 `community-scripts/ProxmoxVE` hat **kein** Honeypot-/OpenCanary-/Cowrie-Script
@@ -206,12 +212,21 @@ stellen und alle Ports freigeben:
    (Default 7) gelöscht, nie ausgeführt.
 2. **Netz-Isolation:** Ideal ist eine eigene Bridge/VLAN/SDN ohne Route ins LAN
    (DMZ). Ist das mit der FRITZ!Box als Router nicht umsetzbar, mindestens die
-   **Proxmox-Firewall** am CT aktivieren (`pct set <CTID> --firewall 1` bzw.
-   GUI: CT → Firewall):
+   **Proxmox-Firewall** für den CT aktivieren:
+   - im CT-Netzwerk `net0` das Flag `firewall=1` setzen (GUI: CT → Netzwerk →
+     `net0` bearbeiten → Firewall; CLI: `net0`-Zeile mit `pct config <CTID>`
+     ansehen und mit `pct set <CTID> --net0 …,firewall=1` neu setzen);
+   - pro-CT-Regeln in `/etc/pve/firewall/<CTID>.fw` (`[OPTIONS] enable: 1`,
+     `[RULES]`), Details und Beispiel siehe Schritt 5 im Abschnitt
+     [Produktiv einrichten](#produktiv-einrichten-schritt-für-schritt);
+   - die Datacenter-Firewall muss global aktiviert sein (`enable: 1` in
+     `/etc/pve/firewall/cluster.fw`). **Achtung:** Damit gilt auch die
+     Host-Policy (Default eingehend DROP) – vorher Host-Regeln für SSH/8006/
+     Cluster/Backup planen oder die Datacenter-Firewall deaktiviert lassen;
    - **eingehend:** nur gewünschte Köder-Ports erlauben; UI-Port 8785 **nur**
      von der Admin-IP/VPN, **nie** aus dem Internet;
    - **ausgehend:** Default DROP; Zugriff aufs LAN (`10.120.1.0/24`) außer
-     admin-IP und gewünschtem Alert-Ziel (z. B. Apprise-Hub/HA) blockieren;
+     Admin-IP und gewünschtem Alert-Ziel (z. B. Apprise-Hub/HA) blockieren;
      Internet nur für Updates/Alerts erlauben (oder ganz sperren, dann müssen
      Alerts über ein erlaubtes Ziel laufen).
 3. **Router-Portfreigaben:** nur die Köder-Ports auf die CT-IP weiterleiten,
@@ -236,23 +251,36 @@ stellen und alle Ports freigeben:
 
 ## Produktiv einrichten (Schritt für Schritt)
 
+**Ablauf auf einen Blick** (ca. 15 min Planung + 5–10 min Installations-Build):
+
+1. Vorbereitung & Planung (Storage, IP, Netz-/Isolationsweg, Backup)
+2. Installation mit fester IP starten
+3. Erstcheck: Login-Datei, Services, UI-Login
+4. Alerts konfigurieren + Testalarm
+5. Exposition & Isolation: VLAN/DMZ oder Proxmox-Firewall, dann Router-Freigaben
+6. Von außen testen und Ereignisse in der UI prüfen
+7. Betrieb: Updates, Backups, Monitoring, Passwortwechsel, Retention
+8. Datenschutz/Recht prüfen + Checkliste abhaken
+
 ### 1. Vorbereitung & Planung
 
 - **Backup/Snapshot** der bestehenden CTs/VMs bzw. der PVE-Konfiguration machen
-  (z. B. `vzdump` des betroffenen CTs) – der Honeypot ist neu, aber die
-  Portfreigaben/Firewall-Änderungen betreffen die Umgebung.
+  (z. B. `vzdump`) und **Notfallzugang** zum Proxmox-Host sicherstellen
+  (SSH/physikalische Konsole), bevor Firewall-Regeln geändert werden.
 - **Storage prüfen:** `pvesm status --content rootdir`. Der Installer braucht
   für den CT `Disk + 1 GB` frei und nimmt bevorzugt einen Thin-Pool; ist der zu
   voll, weicht er mit Warnung auf einen anderen Storage aus. Storage bei Bedarf
   explizit setzen: `--storage local` (oder `local-lvm`, wenn dort genug frei ist).
-- **Netz planen:** Idealerweise eine eigene Bridge/VLAN/SDN (DMZ) ohne Route
-  ins normale LAN. Falls das der Heimrouter nicht hergibt: Proxmox-Firewall
-  am CT aktivieren und Regeln setzen (siehe [Sicherheit](#sicherheit--isolation-wichtig)).
+- **Netz planen:** Bevorzugt eine eigene Bridge/VLAN/SDN (DMZ) ohne Route ins
+  normale LAN. Falls das der Heimrouter nicht hergibt: Proxmox-Firewall für den
+  CT einplanen (Schritt 5) – inklusive Host-Regeln, siehe Warnung dort.
 - **Admin-Zugriff planen:** UI nur aus LAN/VPN (z. B. VPN/Tailscale oder
   Reverse Proxy mit TLS im LAN) – **nie** Port 8785 ins Internet freigeben.
   Admin-SSH gibt es im CT nicht (Port 22 gehört Cowrie).
 - **CT-ID/IP/Hostname** festlegen (z. B. `--id 250 --hostname honeypot --ip
   10.120.1.250/24 --gateway 10.120.1.1`) oder DHCP nutzen.
+- **Nur für den Honeypot:** keine echten Zugangsdaten, Host-Mounts, SSH-Keys
+  oder Proxmox-Tokens in diesem CT – und keine echten Dienste im selben Segment.
 
 ### 2. Installation (Beispiel produktiv)
 
@@ -262,53 +290,159 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/HoneyPotS
   --ip 10.120.1.250/24 --gateway 10.120.1.1
 ```
 
+- Werte (`--id`, `--ip`, `--gateway`, `--storage`, `--rootfs`) an die eigene
+  Umgebung anpassen; für DHCP `--ip`/`--gateway` weglassen. Ohne
+  `--non-interactive` kommen die üblichen Abfragen (Enter = Standard).
 - **UI-Passwort nicht per `--ui-password` auf die Kommandozeile schreiben**
   (Landet in Shell-History/Prozessliste). Ohne Option wird ein Passwort
-  generiert und **am Ende der Installation angezeigt**.
+  generiert und **am Ende der Installation im Klartext angezeigt**.
 - Nach dem Lauf prüfen: Web-UI, **UI-Passwort**, Login-Datei
   `/root/honeypot-server-login.txt` (chmod 600), Services aktiv, alle
   Köder-Ports offen.
+
+### 3. Erstcheck & Zugangsdaten sichern
+
+```bash
+# Installer-Zusammenfassung / Status
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/HoneyPotServer/main/install/honeypot.sh)" --status --id 250
+
+# Login-Datei im CT (enthält Web-UI-URL + UI-Passwort)
+pct exec 250 -- cat /root/honeypot-server-login.txt
+pct exec 250 -- stat -c '%a %U:%G %n' /root/honeypot-server-login.txt
+
+# Dienste + Ports im CT
+pct exec 250 -- systemctl is-active honeypot-server honeypot-cowrie honeypot-opencanary
+pct exec 250 -- ss -tln
+```
+
+- Im Browser `http://<CT-IP>:8785` öffnen und mit dem Passwort einloggen
+  (nur aus LAN/VPN). Passwort in den Passwortmanager übernehmen; nicht in Git,
+  Tickets oder Chats.
+- Die Übersicht muss leer sein (keine Testdaten aus der Installation).
 - Passwort jederzeit abrufen:
   ```bash
   pct exec 250 -- cat /root/honeypot-server-login.txt
   # oder:
   pct exec 250 -- grep HONEYPOT_UI_PASSWORD /opt/honeypot-server/.env.runtime
   ```
-- Zugangsdaten in den Passwortmanager legen; nicht in Git, Tickets oder Chats.
-
-### 3. Exposition & Isolation
-
-- **Router (FRITZ!Box o. ä.):** Nur die Köder-Ports auf die CT-IP weiterleiten,
-  die man wirklich testen will (Internet → Freigaben → Portfreigaben → Gerät/CT-IP).
-  Empfehlung zum Start: **22 (SSH), 80 (HTTP)**; optional 23, 443, 21, 3306,
-  1433, 3389, 5900, 6379, 27017. Keine Freigabe für 8785, kein Admin-SSH.
-- **Proxmox-Firewall / VLAN (dringend empfohlen):**
-  - `pct set 250 --firewall 1` (bzw. GUI: CT → Firewall aktivieren)
-  - **eingehend:** Köder-Ports nur für die weitergeleiteten Ports erlauben;
-    UI 8785 nur von Admin-IP/VPN; alles andere DROP.
-  - **ausgehend:** Default DROP; Zugriff aufs LAN (`10.120.1.0/24`) blockieren
-    (außer ggf. Admin-IP und das Alert-Ziel, z. B. Apprise-Hub/Home Assistant);
-    Internet nur für Updates und/oder Alert-Ziele erlauben.
-  - Test: `curl http://<CT-IP>:8785/health` von Admin-IP muss klappen, von
-    einem nicht-Admin-Host nicht; Köder-Ports von außen prüfen.
-- **LXC-Grundregeln:** unprivileged, kein Docker, keine Host-Mounts, keine
-  SSH-Keys/Proxmox-Tokens/echten Zugangsdaten im CT; keine echten Dienste im
-  selben Segment wie der Köder. Der Container teilt den Host-Kernel – bei
-  Fehlkonfiguration ist das ein Risiko, deshalb Isolation ernst nehmen.
 
 ### 4. Alerts konfigurieren
 
 - UI → **Einstellungen**: Apprise-URLs (eine pro Zeile), z. B.
-  `ntfy://ntfy.sh/dein-thema`, `mailto://user:pass@gmail.com`,
-  `json://192.168.1.20:8080/hook`; Sofortalarm-Schwelle (Default `high`),
-  Digest aktivieren + Intervall (Default 10 min), Aufbewahrung.
+  `ntfy://ntfy.sh/dein-langes-zufaelliges-thema`, `mailto://user:pass@gmail.com`,
+  `tgram://bot-token/chat-id`, `json://192.168.1.20:8080/hook`; Sofortalarm-
+  Schwelle (Default `high`), Digest aktivieren + Intervall (Default 10 min),
+  Aufbewahrung.
 - **Testalarm senden** und Zustellung prüfen (Alert-Protokoll in der UI).
 - Egress beachten: Wenn ausgehend blockiert ist, das Alert-Ziel explizit
-  erlauben. Alert-Kanäle/Tokens nicht in Git; sie liegen in der SQLite im CT.
+  erlauben (Schritt 5). Alert-Kanäle/Tokens nicht in Git; sie liegen in der
+  SQLite im CT.
 - Empfehlung: `high` sofort (Login akzeptiert, Befehle, Uploads), Rest als
   Digest – verhindert Alarm-Flut durch SSH-Bruteforce.
 
-### 5. Betrieb, Updates, Backups
+### 5. Exposition, Isolation & Firewall
+
+**Weg A – DMZ/VLAN/SDN (bevorzugt):** CT in ein eigenes VLAN/Segment ohne
+Route ins normale LAN legen; im Router nur die gewünschten Köder-Ports aus dem
+Internet auf die CT-IP weiterleiten, UI 8785 nur per VPN/Admin-Zugang.
+
+**Weg B – Proxmox-Firewall am CT:** wenn kein getrenntes VLAN möglich ist.
+
+1. **CT-Regeln anlegen** – `/etc/pve/firewall/<CTID>.fw` (Beispiel für
+   `CTID=250`, Admin-Netz `10.120.1.0/24`, Alert-Ziel im LAN `10.120.1.20`):
+
+   ```ini
+   [OPTIONS]
+   enable: 1
+   policy_in: DROP
+   policy_out: DROP
+
+   [RULES]
+   # Admin-UI nur aus dem Admin-Netz/VPN
+   IN ACCEPT -p tcp --dport 8785 -source 10.120.1.0/24
+
+   # Köder-Ports aus dem Internet – nur die gewünschten!
+   IN ACCEPT -p tcp --dport 22
+   IN ACCEPT -p tcp --dport 80
+   # optional: 23, 21, 443, 3306, 1433, 3389, 5900, 6379, 27017
+
+   # Ausgehend: DNS über den Router sowie LAN-Ziele (Alert/Admin) erlauben,
+   # danach den Rest ins LAN blockieren
+   OUT ACCEPT -dest 10.120.1.1 -p udp --dport 53
+   OUT ACCEPT -dest 10.120.1.1 -p tcp --dport 53
+   OUT ACCEPT -dest 10.120.1.20 -p tcp --dport 8123
+   OUT DROP -dest 10.120.1.0/24
+
+   # Internet nur für DNS/HTTP/HTTPS (Updates, ntfy/Telegram/E-Mail)
+   OUT ACCEPT -p udp --dport 53
+   OUT ACCEPT -p tcp --dport 53
+   OUT ACCEPT -p tcp --dport 80
+   OUT ACCEPT -p tcp --dport 443
+   ```
+
+   - Bei **DHCP** statt fester IP zusätzlich `OUT ACCEPT -p udp --dport 67`
+     (bzw. 68→67) erlauben; mit fester IP nicht nötig. DNS-Server/adressen an
+     die eigene Umgebung anpassen (wenn der Router die DNS-Auflösung macht,
+     `10.120.1.1` entsprechend ersetzen).
+   - E-Mail-Versand über Port 587/465 braucht eine weitere `OUT ACCEPT`-Zeile
+     für den Mailserver; Alert-Ziele im LAN vor dem `OUT DROP -dest 10.120.1.0/24`
+     eintragen.
+   - Regeln werden in Proxmox **von oben nach unten** ausgewertet: erst
+     Ausnahmen, dann DROP; die Default-Policy (`policy_in`/`policy_out`) greift
+     erst danach für nicht passende Pakete.
+
+2. **CT-Netzwerk-Firewall-Flag setzen** (`firewall=1` auf `net0`):
+   - GUI: CT → **Netzwerk** → `net0` bearbeiten → **Firewall** aktivieren → OK.
+   - CLI: bestehende `net0`-Zeile übernehmen (behält MAC/IP/Bridge/Tag) und
+     `firewall=1` anhängen:
+     ```bash
+     NET0=$(pct config 250 | sed -n 's/^net0: //p')
+     pct set 250 --net0 "${NET0%,firewall=*},firewall=1"
+     pct config 250 | grep '^net0:'   # Kontrolle: ...firewall=1
+     ```
+3. **Datacenter-Firewall global aktivieren** (falls noch nicht aktiv):
+   `/etc/pve/firewall/cluster.fw` mit `[OPTIONS]` und `enable: 1` (GUI:
+   Datacenter → Firewall → Optionen → Firewall: Enable).
+   **Wichtig:** Ohne Host-Regeln (`/etc/pve/firewall/host.fw`) gilt die
+   Host-Policy standardmäßig **eingehend DROP** – dann sind SSH/Web-UI (8006)
+   und ggf. Cluster/Backup nicht mehr erreichbar. Vorher Host-Regeln für
+   Admin-Netz, 22, 8006, Cluster-/Backup-Ports planen oder die
+   Datacenter-Firewall deaktiviert lassen und stattdessen Weg A nutzen.
+   Änderungen immer mit vorhandener Konsole/Notfallzugang testen.
+4. **Router (FRITZ!Box o. ä.):** Nur die Köder-Ports auf die CT-IP weiterleiten
+   (Internet → Freigaben → Portfreigaben → Gerät/CT-IP). Empfehlung zum Start:
+   **22 (SSH), 80 (HTTP)**; optional 23, 443, 21, 3306, 1433, 3389, 5900,
+   6379, 27017. Keine Freigabe für 8785, kein Admin-SSH.
+5. **Isolation testen:**
+   - vom Admin-Host: `curl http://<CT-IP>:8785/health` muss funktionieren;
+   - von einem Nicht-Admin-Host: UI 8785 muss blockiert sein;
+   - aus dem CT: LAN-Zugriff muss scheitern, z. B.
+     `pct exec 250 -- curl -sS --max-time 3 http://10.120.1.11:8006` (je nach
+     Regelwerk Timeout/„Connection refused“);
+   - Köder-Ports von außen (Handy im Mobilfunknetz, `nc -vz <öffentliche-IP> 22`
+     bzw. Browser `http://<öffentliche-IP>`) prüfen.
+6. **LXC-Grundregeln:** unprivileged, kein Docker, keine Host-Mounts, keine
+   SSH-Keys/Proxmox-Tokens/echten Zugangsdaten im CT; keine echten Dienste im
+   selben Segment wie der Köder. Der Container teilt den Host-Kernel – bei
+   Fehlkonfiguration ist das ein Risiko, deshalb Isolation ernst nehmen.
+
+### 6. Von außen testen & Ereignisse prüfen
+
+- Von einem Mobilfunk-Hotspot (nicht aus dem eigenen LAN, sonst greifen
+  ggf. Router-/NAT-Regeln nicht): Port 22/80 gegen die öffentliche IP prüfen
+  (z. B. `ssh -o ConnectTimeout=5 root@<öffentliche-IP>` → Banner von Cowrie,
+  `curl -I http://<öffentliche-IP>` → Fake-Login-Seite).
+- In der UI unter **Ereignisse** müssen die Treffer mit Quell-IP, Dienst und
+  Rohdaten erscheinen (HTTP-Köder loggt auch `/.env`, `/wp-login.php` usw.).
+- Optional ARTEX-Hinweis testen:
+  `curl -A 'artex-enrich/1.0' http://<CT-IP>/.env` (aus dem erlaubten Netz) →
+  Ereignis mit ARTEX-Badge in der UI.
+- Testdaten danach bei Bedarf löschen (UI bietet keine Löschfunktion für
+  einzelne Events; Test-CT neu installieren oder DB nach Backup zurücksetzen).
+- **Wichtig:** Portfreigaben nur so lange aktiv lassen, wie gewünscht; keine
+  Freigabe für 8785.
+
+### 7. Betrieb, Updates, Backups
 
 - **Status:** `…/install/honeypot.sh --status --id 250` (Services, Versionen,
   Web-UI-Health). Nach Änderungen einen **Reboot-Test** machen:
@@ -344,7 +478,7 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/HoneyPotS
 - **Zeit:** Logs werden in UTC gespeichert, die UI zeigt lokale Zeit; Host/CT
   sollten per NTP synchron sein (wichtig für Korrelation und Log-Vergleiche).
 
-### 6. Datenschutz & Recht
+### 8. Datenschutz & Recht
 
 - Loggen von Angreifer-IPs und -Versuchen zum Zweck der Netzsicherheit ist
   regelmäßig über berechtigtes Interesse (Art. 6 Abs. 1 lit. f DSGVO) bzw.
@@ -356,14 +490,16 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/HoneyPotS
 - Logs können personenbezogene Daten (IPs, Credentials) enthalten – Zugriff
   beschränken, Löschfristen dokumentieren.
 
-### 7. Produktiv-Checkliste
+### 9. Produktiv-Checkliste
 
-- [ ] Backup/Snapshot vor der Installation
+- [ ] Backup/Snapshot vor der Installation, Notfallzugang zum Host geklärt
 - [ ] Storage hat genug Platz (Disk + 1 GB Reserve)
 - [ ] CT unprivileged, isoliert (VLAN/DMZ oder PVE-Firewall mit Egress-Sperre)
+- [ ] Host-Regeln vor Aktivierung der Datacenter-Firewall getestet
 - [ ] UI-Passwort am Installationsende notiert / in Login-Datei gesichert
 - [ ] Router: nur gewünschte Köder-Ports auf CT-IP, **nie 8785**
 - [ ] Alerts konfiguriert und Testalarm erfolgreich
+- [ ] Von außen getestet, Ereignisse in der UI sichtbar, ARTEX-Hinweis geprüft
 - [ ] `--status` grün, Reboot-Test gemacht
 - [ ] Update- und Backup-Routine festgelegt, Retention geprüft
 - [ ] Monitoring auf `/health`
